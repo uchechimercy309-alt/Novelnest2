@@ -1,0 +1,67 @@
+const express=require('express'),fs=require('fs'),crypto=require('crypto'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken');
+const PAYSTACK_SECRET=process.env.PAYSTACK_SECRET||'',JWT_SECRET=process.env.JWT_SECRET||crypto.randomBytes(32).toString('hex'),BASE_URL=process.env.BASE_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:3000',PORT=process.env.PORT||3000;
+const PRICE=+(process.env.PRICE_KOBO||300000),FREE=6,MIN_WORDS=30000,CREATOR_SHARE=30;
+if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled');if(!process.env.JWT_SECRET)console.warn('JWT_SECRET not set: logins reset on every restart');
+// NOTE: JSON file store for simplicity. Move to Postgres before real scale.
+const DB=process.env.DB_PATH||'data.json';
+let db=fs.existsSync(DB)?JSON.parse(fs.readFileSync(DB)):{users:[],novels:[],purchases:[]};
+const save=()=>fs.writeFileSync(DB,JSON.stringify(db));
+const ps=(p,m='GET',b)=>!PAYSTACK_SECRET?Promise.resolve({status:false,message:'Payments are not set up yet (PAYSTACK_SECRET is missing)'}):fetch('https://api.paystack.co'+p,{method:m,headers:{Authorization:'Bearer '+PAYSTACK_SECRET,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
+const app=express();app.use(express.json({limit:'12mb',verify:(q,s,buf)=>q.raw=buf}));
+const wrap=f=>(q,s)=>Promise.resolve(f(q,s)).catch(e=>{console.error(e);s.status(500).json({error:'Server error'})});
+const auth=(q,s,n)=>{try{q.uid=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET).id;q.user=db.users.find(u=>u.id===q.uid);if(!q.user)throw 0;n()}catch{s.status(401).json({error:'Please log in'})}};
+const optAuth=(q,s,n)=>{try{q.uid=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET).id}catch{}n()};
+const tok=u=>({token:jwt.sign({id:u.id},JWT_SECRET,{expiresIn:'60d'}),user:{id:u.id,name:u.name,email:u.email,payout:!!u.sub}});
+const has=(uid,nv)=>uid&&(nv.owner===uid||db.purchases.some(p=>p.userId===uid&&p.novelId===nv.id));
+const words=t=>(t.trim().match(/\S+/g)||[]).length;
+function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
+ if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
+ const w=t.trim().split(/\s+/),o=[];for(let i=0;i<w.length;i+=1500)o.push({t:'Chapter '+(o.length+1),x:w.slice(i,i+1500).join(' ')});return o}
+const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length});
+function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))return;db.purchases.push({ref,userId,novelId,amount,at:Date.now()});save()}
+
+app.post('/api/register',wrap(async(q,s)=>{const{name,email,password}=q.body;
+ if(!name||!email||!password||password.length<6)return s.status(400).json({error:'Name, email and a 6+ character password required'});
+ if(db.users.some(u=>u.email===email.toLowerCase()))return s.status(400).json({error:'Email already registered'});
+ const u={id:crypto.randomUUID(),name,email:email.toLowerCase(),hash:await bcrypt.hash(password,10)};db.users.push(u);save();s.json(tok(u))}));
+app.post('/api/login',wrap(async(q,s)=>{const u=db.users.find(x=>x.email===(q.body.email||'').toLowerCase());
+ if(!u||!await bcrypt.compare(q.body.password||'',u.hash))return s.status(400).json({error:'Wrong email or password'});s.json(tok(u))}));
+app.get('/api/banks',wrap(async(q,s)=>{const r=await ps('/bank?country=nigeria');s.json((r.data||[]).map(b=>({name:b.name,code:b.code})))}));
+app.post('/api/payout',auth,wrap(async(q,s)=>{const{bank_code,account_number}=q.body;
+ const r=await ps('/subaccount','POST',{business_name:q.user.name,settlement_bank:bank_code,account_number,percentage_charge:100-CREATOR_SHARE}); // percentage_charge = YOUR (platform) share
+ if(!r.status)return s.status(400).json({error:r.message||'Could not verify bank account'});
+ q.user.sub=r.data.subaccount_code;save();s.json({ok:true,account_name:r.data.account_name})}));
+app.get('/api/novels',(q,s)=>{const t=(q.query.q||'').toLowerCase();let l=db.novels.filter(n=>!t||[n.title,n.author,n.genre].join(' ').toLowerCase().includes(t));
+ const score=n=>(n.reads||0)+db.purchases.filter(p=>p.novelId===n.id).length*10;
+ if(q.query.sort==='popular')l=[...l].sort((a,b)=>score(b)-score(a));s.json(l.map(pub))});
+app.get('/api/novels/:id',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});
+ s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n),price:PRICE,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
+app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id),i=+q.params.i;
+ if(!n||!n.chapters[i])return s.status(404).json({error:'Not found'});
+ if(i>=FREE&&!has(q.uid,n))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}s.json(n.chapters[i])});
+app.post('/api/novels',auth,wrap(async(q,s)=>{if(!q.user.sub)return s.status(400).json({error:'Add your payout bank account first'});
+ const{title,genre,desc,text}=q.body;if(!title||!text)return s.status(400).json({error:'Title and text required'});
+ const w=words(text);if(w<MIN_WORDS)return s.status(400).json({error:`Your novel has ${w} words. Minimum is ${MIN_WORDS}.`});
+ const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than 6 chapters'});
+ const n={id:crypto.randomUUID(),title,author:q.user.name,genre,desc:desc||'',owner:q.uid,sub:q.user.sub,chapters:ch,at:Date.now()};db.novels.unshift(n);save();s.json(pub(n))}));
+app.post('/api/pay/:id',auth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});
+ if(has(q.uid,n))return s.status(400).json({error:'Already unlocked'});
+ const ref='nn_'+crypto.randomBytes(10).toString('hex');
+ const r=await ps('/transaction/initialize','POST',{email:q.user.email,amount:PRICE,currency:'NGN',reference:ref,callback_url:BASE_URL+'/',subaccount:n.sub,metadata:{novelId:n.id,userId:q.uid}});
+ if(!r.status)return s.status(400).json({error:r.message});s.json({url:r.data.authorization_url})}));
+app.get('/api/pay/verify/:ref',auth,wrap(async(q,s)=>{const r=await ps('/transaction/verify/'+q.params.ref);const d=r.data;
+ if(r.status&&d.status==='success'&&d.amount>=PRICE&&d.metadata?.userId===q.uid){grant(d.reference,q.uid,d.metadata.novelId,d.amount);return s.json({ok:true,novelId:d.metadata.novelId})}
+ s.status(400).json({error:'Payment not confirmed'})}));
+app.post('/api/webhook',(q,s)=>{const h=crypto.createHmac('sha512',PAYSTACK_SECRET).update(q.raw).digest('hex');
+ if(h!==q.headers['x-paystack-signature'])return s.sendStatus(401);
+ const e=q.body;if(e.event==='charge.success'&&e.data.amount>=PRICE&&e.data.metadata?.novelId)grant(e.data.reference,e.data.metadata.userId,e.data.metadata.novelId,e.data.amount);s.sendStatus(200)});
+app.get('/api/earnings',auth,(q,s)=>{const l=db.novels.filter(n=>n.owner===q.uid).map(n=>{const c=db.purchases.filter(p=>p.novelId===n.id),g=c.reduce((a,p)=>a+p.amount,0);
+ return{title:n.title,sales:c.length,gross:g/100,share:g*CREATOR_SHARE/10000}});s.json({novels:l,total:l.reduce((a,x)=>a+x.share,0)})});
+const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now()-864e5).toISOString().slice(0,10);
+app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
+app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
+app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
+app.get('/api/me',auth,(q,s)=>s.json({streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
+app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET}));
+const P=require('path');['index.html','manifest.json','sw.js','icon-192.png','icon-512.png'].forEach(f=>app.get('/'+f,(q,r)=>r.sendFile(P.join(__dirname,f))));
+app.get('/',(q,r)=>r.sendFile(P.join(__dirname,'index.html')));app.listen(PORT,()=>console.log('NovelNest on '+PORT));

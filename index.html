@@ -1,0 +1,61 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>NovelNest</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#c2410c">
+<link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<style>
+:root{--bg:#faf7f2;--card:#fff;--tx:#241f1a;--mut:#7a7066;--ac:#c2410c;--ac2:#fde8dc;--bd:#e8e0d5}
+@media(prefers-color-scheme:dark){:root{--bg:#17130f;--card:#221c16;--tx:#f1ebe3;--mut:#a39888;--ac:#fb923c;--ac2:#3a2414;--bd:#35291f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:auto;padding:env(safe-area-inset-top) 0 90px}
+header{position:sticky;top:0;background:var(--bg);padding:12px 16px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--bd);z-index:5}
+h1{font:700 20px Georgia,serif;margin:0;flex:1;color:var(--ac)}main{padding:16px}
+button,input,select,textarea{font:inherit;color:inherit}
+.btn{background:var(--ac);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:600}.btn.g{background:var(--ac2);color:var(--ac)}.btn.w{width:100%;margin-top:8px}.ic{background:none;border:0;font-size:20px}
+nav{position:fixed;bottom:0;left:0;right:0;max-width:640px;margin:auto;display:flex;background:var(--card);border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;border:0;padding:12px 0;color:var(--mut);font-size:13px}nav .on{color:var(--ac);font-weight:700}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.nv{background:var(--card);border:1px solid var(--bd);border-radius:14px;overflow:hidden}
+.cv{height:120px;display:flex;align-items:flex-end;padding:10px;color:#fff;font:700 16px Georgia,serif;background:var(--ac)}.m{padding:8px 10px;font-size:13px;color:var(--mut)}
+input,select,textarea{width:100%;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;margin:4px 0 12px}textarea{min-height:160px}
+label,.mut{font-size:13px;color:var(--mut)}.err{color:#dc2626;font-size:14px}.box{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px;margin-bottom:14px}
+.row{display:flex;justify-content:space-between;padding:12px 4px;border-bottom:1px solid var(--bd)}.read{font:18px/1.8 Georgia,serif;white-space:pre-wrap}
+</style></head><body>
+<header><button class="ic" id="bk" hidden>←</button><h1>NovelNest</h1><button class="ic" id="out" hidden>⎋</button></header>
+<main id="A"></main>
+<nav id="nav"><button data-v="home">📚 Discover</button><button data-v="lib">🔖 Library</button><button data-v="write">✍️ Write</button><button data-v="earn">💰 Earnings</button></nav>
+<script>
+const $=s=>document.querySelector(s),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let T=localStorage.getItem('t'),U=JSON.parse(localStorage.getItem('u')||'null'),V='home',NID=null,CH=0,Q='',SORT='new';
+const naira=k=>'₦'+(k/100).toLocaleString();
+async function api(p,m='GET',b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json',...(T?{Authorization:'Bearer '+T}:{})},body:b&&JSON.stringify(b)});
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(new Error(j.error||'Error'),{status:r.status,data:j});return j}
+const go=(v,id)=>{V=v;if(id!==undefined)NID=id;render();scrollTo(0,0)};
+function authView(){$('#A').innerHTML=`<div class="box"><h3 style="margin-top:0">Log in or sign up</h3><label>Name (sign up only)</label><input id="n"><label>Email</label><input id="e" type="email"><label>Password</label><input id="p" type="password"><div class="err" id="er"></div><button class="btn w" id="li">Log in</button><button class="btn g w" id="su">Create account</button></div>`;
+ const f=async k=>{try{const r=await api('/'+k,'POST',{name:$('#n').value,email:$('#e').value,password:$('#p').value});T=r.token;U=r.user;localStorage.setItem('t',T);localStorage.setItem('u',JSON.stringify(U));render()}catch(e){$('#er').textContent=e.message}};
+ $('#li').onclick=()=>f('login');$('#su').onclick=()=>f('register')}
+async function render(){
+ $('#bk').hidden=!(V==='novel'||V==='read');$('#out').hidden=!T;
+ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===V));
+ const A=$('#A');
+ try{
+ if(V==='home'){const l=await api('/novels?q='+encodeURIComponent(Q)+'&sort='+SORT);A.innerHTML=`<input id="q" placeholder="Search title, author or genre" value="${esc(Q)}"><div style="display:flex;gap:8px;margin-bottom:12px"><button class="btn ${SORT==='new'?'':'g'}" data-s="new">New</button><button class="btn ${SORT==='popular'?'':'g'}" data-s="popular">🔥 Popular</button></div>`+(l.length?`<div class="grid">${l.map(n=>`<div class="nv" data-n="${n.id}"><div class="cv">${esc(n.title)}</div><div class="m">${esc(n.author)}<br>${esc(n.genre||'')}</div></div>`).join('')}</div>`:'<p class="mut">No novels yet. Be the first to write one.</p>');
+  $('#q').onchange=e=>{Q=e.target.value;render()};A.querySelectorAll('[data-s]').forEach(e=>e.onclick=()=>{SORT=e.dataset.s;render()});A.querySelectorAll('[data-n]').forEach(e=>e.onclick=()=>go('novel',e.dataset.n))}
+ else if(V==='novel'){const n=await api('/novels/'+NID);A.innerHTML=`<div class="box"><div class="cv" style="border-radius:12px;height:140px">${esc(n.title)}</div><h2 style="margin:12px 0 2px">${esc(n.title)}</h2><div class="mut">by ${esc(n.author)} · ${n.chapters} chapters</div><p>${esc(n.desc)}</p><button class="btn" id="rd">${n.progress?`Continue ch. ${n.progress+1}`:'Start reading'}</button> <button class="btn g" id="lb">🔖 Library</button>${n.unlocked?'':`<button class="btn w" id="ul">🔓 Unlock chapters ${n.free+1}–${n.chapters} · ${naira(n.price)}</button><div class="mut">Pay with Google Pay, card, bank transfer or USSD</div>`}</div>
+  ${n.titles.map((t,i)=>`<div class="row" data-c="${i}"><span>${esc(t)}</span><span>${i<n.free||n.unlocked?'':'🔒'}</span></div>`).join('')}`;
+  $('#rd').onclick=()=>open(n.progress||0);$('#lb').onclick=async()=>{if(!T){V='write';return render()}const r=await api('/lib/'+NID,'POST');$('#lb').textContent=r.in?'✓ In library':'🔖 Library'};if(!n.unlocked)$('#ul').onclick=()=>pay();A.querySelectorAll('[data-c]').forEach(e=>e.onclick=()=>open(+e.dataset.c));window._n=n}
+ else if(V==='read'){try{const c=await api(`/novels/${NID}/ch/${CH}`);const n=window._n||await api('/novels/'+NID);A.innerHTML=`<h3>${esc(c.t)}</h3><div class="read">${esc(c.x)}</div><div style="display:flex;gap:10px;margin-top:24px"><button class="btn g" id="pv" ${CH?'':'disabled'}>← Prev</button><button class="btn" id="nx" style="flex:1" ${CH<n.chapters-1?'':'disabled'}>Next →</button></div>`;$('#pv').onclick=()=>open(CH-1);$('#nx').onclick=()=>open(CH+1)}catch(e){if(e.status===402)return pay();throw e}}
+ else if(!T){authView()}
+ else if(V==='lib'){const r=await api('/me');A.innerHTML=`<div class="box">🔥 ${r.streak}-day reading streak <button class="btn g" id="ci" style="float:right;padding:4px 12px" ${r.checked?'disabled':''}>${r.checked?'Checked in ✓':'Check in'}</button></div>`+(r.lib.map(n=>`<div class="row" data-n="${n.id}"><span>${esc(n.title)}<br><span class="mut">Continue chapter ${n.ch+1}</span></span><span>›</span></div>`).join('')||'<p class="mut">Your library is empty. Tap “Library” on any novel to save it.</p>');
+  if(!r.checked)$('#ci').onclick=async()=>{await api('/checkin','POST');render()};A.querySelectorAll('[data-n]').forEach(e=>e.onclick=()=>go('novel',e.dataset.n))}
+ else if(V==='write'){const banks=U.payout?[]:await api('/banks');A.innerHTML=(U.payout?'<div class="box">✅ Payout account connected. You earn 30% of every sale straight into your bank.</div>':`<div class="box"><h3 style="margin-top:0">1. Add payout bank account</h3><label>Bank</label><select id="bk2">${banks.map(b=>`<option value="${b.code}">${esc(b.name)}</option>`).join('')}</select><label>Account number</label><input id="ac" inputmode="numeric" maxlength="10"><div class="err" id="e1"></div><button class="btn w" id="sp">Save account</button></div>`)+
+  `<div class="box"><h3 style="margin-top:0">${U.payout?'':'2. '}Upload novel</h3><p class="mut">Minimum 30,000 words. Chapters 1–6 are free; the rest unlock for ${naira(300000)}. Use "Chapter 1", "Chapter 2" headings.</p><label>Title</label><input id="t"><label>Genre</label><input id="g"><label>Description</label><input id="d"><label>Full text</label><textarea id="x"></textarea><div class="mut" id="wc">0 / 30,000 words</div><div class="err" id="e2"></div><button class="btn w" id="pb">Publish</button></div>`;
+  $('#x').oninput=e=>{const w=(e.target.value.match(/\S+/g)||[]).length;$('#wc').textContent=w.toLocaleString()+' / 30,000 words'};
+  if(!U.payout)$('#sp').onclick=async()=>{try{await api('/payout','POST',{bank_code:$('#bk2').value,account_number:$('#ac').value});U.payout=true;localStorage.setItem('u',JSON.stringify(U));render()}catch(e){$('#e1').textContent=e.message}};
+  $('#pb').onclick=async()=>{try{const r=await api('/novels','POST',{title:$('#t').value,genre:$('#g').value,desc:$('#d').value,text:$('#x').value});go('novel',r.id)}catch(e){$('#e2').textContent=e.message}}}
+ else if(V==='earn'){const r=await api('/earnings');A.innerHTML=`<div class="box"><b style="font-size:24px">₦${r.total.toLocaleString()}</b><div class="mut">Your 30% share (paid to your bank by Paystack automatically)</div></div>`+(r.novels.map(n=>`<div class="row"><span>${esc(n.title)}<br><span class="mut">${n.sales} unlocks</span></span><b>₦${n.share.toLocaleString()}</b></div>`).join('')||'<p class="mut">No novels yet.</p>')}
+ }catch(e){if(e.status===401){T=null;localStorage.removeItem('t');authView()}else A.innerHTML='<p class="err">'+esc(e.message)+'</p>'}}
+function open(i){CH=i;V='read';if(T)api('/progress','POST',{novelId:NID,ch:i}).catch(()=>{});render();scrollTo(0,0)}
+async function pay(){if(!T){V='write';return authView()}try{const r=await api('/pay/'+NID,'POST');location.href=r.url}catch(e){alert(e.message)}}
+$('#bk').onclick=()=>go(V==='read'?'novel':'home');$('#out').onclick=()=>{localStorage.clear();T=U=null;go('home')};
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>go(b.dataset.v));
+if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js');
+(async()=>{const ref=new URLSearchParams(location.search).get('reference');
+ if(ref&&T){history.replaceState({},'','/');try{const r=await api('/pay/verify/'+ref);NID=r.novelId;V='novel'}catch(e){alert(e.message)}}render()})();
+</script></body></html>
