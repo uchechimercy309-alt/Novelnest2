@@ -1,4 +1,3 @@
-
 services:
   - type: web
     name: novelnest
@@ -8,6 +7,8 @@ services:
     startCommand: npm start
     envVars:
       - key: PAYSTACK_SECRET
+        sync: false
+      - key: DATABASE_URL
         sync: false
       - key: JWT_SECRET
         generateValue: true

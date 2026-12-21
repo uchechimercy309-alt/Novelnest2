@@ -3,9 +3,16 @@ const PAYSTACK_SECRET=process.env.PAYSTACK_SECRET||'',JWT_SECRET=process.env.JWT
 const PRICE=+(process.env.PRICE_KOBO||300000),FREE=6,MIN_WORDS=30000,CREATOR_SHARE=30;
 if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled');if(!process.env.JWT_SECRET)console.warn('JWT_SECRET not set: logins reset on every restart');
 // NOTE: JSON file store for simplicity. Move to Postgres before real scale.
-const DB=process.env.DB_PATH||'data.json';
+const DB=process.env.DB_PATH||'data.json',DBURL=process.env.DATABASE_URL;
 let db=fs.existsSync(DB)?JSON.parse(fs.readFileSync(DB)):{users:[],novels:[],purchases:[]};
-const save=()=>fs.writeFileSync(DB,JSON.stringify(db));
+let pool=null,timer=null;
+const flush=async()=>{timer=null;if(!pool)return fs.writeFileSync(DB,JSON.stringify(db));try{await pool.query('insert into kv(k,v) values($1,$2) on conflict (k) do update set v=excluded.v',['db',JSON.stringify(db)])}catch(e){console.error('DB save failed',e.message)}};
+const save=()=>{if(!pool)return flush();if(!timer)timer=setTimeout(flush,300)};
+async function init(){if(!DBURL){console.warn('DATABASE_URL not set: data is kept in a local file and is LOST on restart');return}
+ const{Pool}=require('pg');pool=new Pool({connectionString:DBURL,ssl:{rejectUnauthorized:false}});
+ await pool.query('create table if not exists kv(k text primary key, v jsonb not null)');
+ const r=await pool.query('select v from kv where k=$1',['db']);if(r.rows[0])db=r.rows[0].v;else await flush()}
+process.on('SIGTERM',async()=>{if(timer)clearTimeout(timer);await flush();process.exit(0)});
 const ps=(p,m='GET',b)=>!PAYSTACK_SECRET?Promise.resolve({status:false,message:'Payments are not set up yet (PAYSTACK_SECRET is missing)'}):fetch('https://api.paystack.co'+p,{method:m,headers:{Authorization:'Bearer '+PAYSTACK_SECRET,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
 const app=express();app.use(express.json({limit:'12mb',verify:(q,s,buf)=>q.raw=buf}));
 const wrap=f=>(q,s)=>Promise.resolve(f(q,s)).catch(e=>{console.error(e);s.status(500).json({error:'Server error'})});
@@ -17,7 +24,7 @@ const words=t=>(t.trim().match(/\S+/g)||[]).length;
 function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
  if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
  const w=t.trim().split(/\s+/),o=[];for(let i=0;i<w.length;i+=1500)o.push({t:'Chapter '+(o.length+1),x:w.slice(i,i+1500).join(' ')});return o}
-const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length});
+const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length,completed:!!n.completed});
 function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))return;db.purchases.push({ref,userId,novelId,amount,at:Date.now()});save()}
 
 app.post('/api/register',wrap(async(q,s)=>{const{name,email,password}=q.body;
@@ -35,7 +42,7 @@ app.get('/api/novels',(q,s)=>{const t=(q.query.q||'').toLowerCase();let l=db.nov
  const score=n=>(n.reads||0)+db.purchases.filter(p=>p.novelId===n.id).length*10;
  if(q.query.sort==='popular')l=[...l].sort((a,b)=>score(b)-score(a));s.json(l.map(pub))});
 app.get('/api/novels/:id',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});
- s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n),price:PRICE,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
+ s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n),price:PRICE,mine:n.owner===q.uid,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
 app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id),i=+q.params.i;
  if(!n||!n.chapters[i])return s.status(404).json({error:'Not found'});
  if(i>=FREE&&!has(q.uid,n))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}s.json(n.chapters[i])});
@@ -63,5 +70,12 @@ app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.index
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
 app.get('/api/me',auth,(q,s)=>s.json({streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
 app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET}));
+app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(pub)));
+app.post('/api/novels/:id/chapters',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.status(403).json({error:'Only the author can add chapters'});
+ const text=(q.body.text||'').trim();if(words(text)<200)return s.status(400).json({error:'Chapter text is too short (200 words minimum)'});
+ const multi=[...text.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)].length>=2;
+ const add=multi?split(text):[{t:(q.body.title||'').trim()||'Chapter '+(n.chapters.length+1),x:text}];
+ n.chapters.push(...add);save();s.json({added:add.length,chapters:n.chapters.length})});
+app.post('/api/novels/:id/complete',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.sendStatus(403);n.completed=!!q.body.completed;save();s.json({completed:n.completed})});
 const P=require('path');['index.html','manifest.json','sw.js','icon-192.png','icon-512.png'].forEach(f=>app.get('/'+f,(q,r)=>r.sendFile(P.join(__dirname,f))));
-app.get('/',(q,r)=>r.sendFile(P.join(__dirname,'index.html')));app.listen(PORT,()=>console.log('NovelNest on '+PORT));
+app.get('/',(q,r)=>r.sendFile(P.join(__dirname,'index.html')));init().then(()=>app.listen(PORT,()=>console.log('NovelNest on '+PORT))).catch(e=>{console.error('Startup failed',e);process.exit(1)});
