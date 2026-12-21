@@ -1,7 +1,9 @@
+
 services:
   - type: web
     name: novelnest
     runtime: node
+    plan: free
     buildCommand: npm install
     startCommand: npm start
     envVars:
