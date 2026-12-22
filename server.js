@@ -1,5 +1,5 @@
 const express=require('express'),fs=require('fs'),crypto=require('crypto'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken');
-const PAYSTACK_SECRET=process.env.PAYSTACK_SECRET||'',JWT_SECRET=process.env.JWT_SECRET||crypto.randomBytes(32).toString('hex'),BASE_URL=process.env.BASE_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:3000',PORT=process.env.PORT||3000;
+const PAYSTACK_SECRET=(process.env.PAYSTACK_SECRET||'').replace(/\s+/g,'').replace(/^["']|["']$/g,''),JWT_SECRET=process.env.JWT_SECRET||crypto.randomBytes(32).toString('hex'),BASE_URL=process.env.BASE_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:3000',PORT=process.env.PORT||3000;
 const PRICE=+(process.env.PRICE_KOBO||300000),FREE=6,MIN_WORDS=30000,CREATOR_SHARE=30;
 if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled');if(!process.env.JWT_SECRET)console.warn('JWT_SECRET not set: logins reset on every restart');
 // NOTE: JSON file store for simplicity. Move to Postgres before real scale.
@@ -8,12 +8,17 @@ let db=fs.existsSync(DB)?JSON.parse(fs.readFileSync(DB)):{users:[],novels:[],pur
 let pool=null,timer=null;
 const flush=async()=>{timer=null;if(!pool)return fs.writeFileSync(DB,JSON.stringify(db));try{await pool.query('insert into kv(k,v) values($1,$2) on conflict (k) do update set v=excluded.v',['db',JSON.stringify(db)])}catch(e){console.error('DB save failed',e.message)}};
 const save=()=>{if(!pool)return flush();if(!timer)timer=setTimeout(flush,300)};
-async function init(){if(!DBURL){console.warn('DATABASE_URL not set: data is kept in a local file and is LOST on restart');return}
- const{Pool}=require('pg');pool=new Pool({connectionString:DBURL,ssl:{rejectUnauthorized:false}});
- await pool.query('create table if not exists kv(k text primary key, v jsonb not null)');
- const r=await pool.query('select v from kv where k=$1',['db']);if(r.rows[0])db=r.rows[0].v;else await flush()}
+let dbInfo={db:false,dbHost:null,dbError:null};
+async function init(){if(!DBURL){console.warn('DATABASE_URL not set: data is kept in a local file and is LOST on restart');dbInfo.dbError='DATABASE_URL not set';return}
+ let u=DBURL.replace(/\s+/g,'');const m=u.match(/postgres(?:ql)?:\/\/.*/i);if(m)u=m[0];
+ let host;try{host=new URL(u).hostname}catch(e){dbInfo.dbError='DATABASE_URL is not a valid link';console.error(dbInfo.dbError);return}
+ dbInfo.dbHost=host;console.log('Database host: '+host);
+ try{const{Pool}=require('pg');const p=new Pool({connectionString:u,ssl:{rejectUnauthorized:false},connectionTimeoutMillis:10000});
+  await p.query('create table if not exists kv(k text primary key, v jsonb not null)');
+  const r=await p.query('select v from kv where k=$1',['db']);pool=p;if(r.rows[0])db=r.rows[0].v;else await flush();dbInfo.db=true}
+ catch(e){dbInfo.dbError=e.message;console.error('Database connection failed, running WITHOUT saving:',e.message)}}
 process.on('SIGTERM',async()=>{if(timer)clearTimeout(timer);await flush();process.exit(0)});
-const ps=(p,m='GET',b)=>!PAYSTACK_SECRET?Promise.resolve({status:false,message:'Payments are not set up yet (PAYSTACK_SECRET is missing)'}):fetch('https://api.paystack.co'+p,{method:m,headers:{Authorization:'Bearer '+PAYSTACK_SECRET,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
+const ps=(p,m='GET',b)=>/^pk_/.test(PAYSTACK_SECRET)?Promise.resolve({status:false,message:'PAYSTACK_SECRET contains the PUBLIC key (pk_). Use the SECRET key that starts with sk_'}):!PAYSTACK_SECRET?Promise.resolve({status:false,message:'Payments are not set up yet (PAYSTACK_SECRET is missing)'}):fetch('https://api.paystack.co'+p,{method:m,headers:{Authorization:'Bearer '+PAYSTACK_SECRET,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
 const app=express();app.use(express.json({limit:'12mb',verify:(q,s,buf)=>q.raw=buf}));
 const wrap=f=>(q,s)=>Promise.resolve(f(q,s)).catch(e=>{console.error(e);s.status(500).json({error:'Server error'})});
 const auth=(q,s,n)=>{try{q.uid=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET).id;q.user=db.users.find(u=>u.id===q.uid);if(!q.user)throw 0;n()}catch{s.status(401).json({error:'Please log in'})}};
@@ -69,7 +74,7 @@ app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.no
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
 app.get('/api/me',auth,(q,s)=>s.json({streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
-app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET}));
+app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET,keyType:(PAYSTACK_SECRET.match(/^(sk|pk)_(live|test)_/)||['none'])[0],...dbInfo}));
 app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(pub)));
 app.post('/api/novels/:id/chapters',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.status(403).json({error:'Only the author can add chapters'});
  const text=(q.body.text||'').trim();if(words(text)<200)return s.status(400).json({error:'Chapter text is too short (200 words minimum)'});
