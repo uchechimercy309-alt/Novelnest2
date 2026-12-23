@@ -46,6 +46,11 @@ const PATHM=require('path'),COVERDIR=process.env.COVER_DIR||'covers';
 const coverTbl=()=>pool.query('create table if not exists covers(id text primary key, data bytea not null)');
 const coverPut=async(id,buf)=>{if(pool){await coverTbl();await pool.query('insert into covers(id,data) values($1,$2) on conflict (id) do update set data=excluded.data',[id,buf])}else{fs.mkdirSync(COVERDIR,{recursive:true});fs.writeFileSync(PATHM.join(COVERDIR,id+'.jpg'),buf)}};
 const coverGet=async id=>{if(pool){await coverTbl();const r=await pool.query('select data from covers where id=$1',[id]);return r.rows[0]?r.rows[0].data:null}const f=PATHM.join(COVERDIR,id+'.jpg');return fs.existsSync(f)?fs.readFileSync(f):null};
+const FB_ID=process.env.FB_PAGE_ID||'',FB_TOKEN=process.env.FB_PAGE_TOKEN||'',FB_VER=process.env.FB_API_VERSION||'v25.0';
+async function fbPost(n){if(!FB_ID||!FB_TOKEN)return{ok:false,error:'Facebook is not connected. Add FB_PAGE_ID and FB_PAGE_TOKEN in Render.'};
+ try{const body=new URLSearchParams({message:'📖 New on NovelNest: "'+n.title+'" by '+n.author+(n.genre?' ('+n.genre+')':'')+'\n\n'+String(n.desc||'').slice(0,300)+'\n\nRead the first '+FREE+' chapters free!',link:BASE_URL+'/n/'+n.id,access_token:FB_TOKEN});
+  const r=await fetch('https://graph.facebook.com/'+FB_VER+'/'+FB_ID+'/feed',{method:'POST',body});const j=await r.json();
+  if(!r.ok||j.error)return{ok:false,error:(j.error&&j.error.message)||'Facebook refused the post'};n.fbPost=j.id;save();return{ok:true,id:j.id}}catch(e){return{ok:false,error:e.message}}}
 const words=t=>(t.trim().match(/\S+/g)||[]).length;
 function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
  if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
@@ -120,7 +125,7 @@ app.post('/api/novels/:id/edit-fee',auth,wrap(async(q,s)=>{const n=db.novels.fin
 const adminOnly=(q,s,next)=>isAdmin(q.user)?next():s.status(403).json({error:'Admins only'});
 app.get('/api/admin/pending',auth,adminOnly,(q,s)=>s.json(db.novels.filter(n=>['pending','editing','changes'].includes(st(n))).map(pub)));
 app.post('/api/admin/novels/:id/review',auth,adminOnly,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});const d=q.body.decision;
- if(d==='approve'){n.status='approved';n.note=''}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
+ if(d==='approve'){n.status='approved';n.note='';if(!n.fbPost&&FB_ID&&FB_TOKEN)fbPost(n).then(x=>{if(!x.ok)console.error('Facebook post failed:',x.error)})}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
 app.get('/api/admin/stats',auth,adminOnly,(q,s)=>{const now=Date.now(),D=864e5,U=db.users,c=f=>U.filter(f).length;const gross=db.purchases.reduce((a,p)=>a+p.amount,0)/100;
  s.json({users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
 app.get('/api/wallet',auth,(q,s)=>{const w=walletOf(q.uid),L=(db.withdrawals||[]).filter(x=>x.userId===q.uid).sort((a,b)=>b.at-a.at);const b=q.user.bank;
@@ -153,6 +158,10 @@ app.post('/api/novels/:id/cover',auth,wrap(async(q,s)=>{const n=db.novels.find(x
  if(buf[0]!==0xFF||buf[1]!==0xD8)return s.status(400).json({error:'Not a valid picture'});
  await coverPut(n.id,buf);n.coverAt=Date.now();save();s.json({ok:true,v:n.coverAt})}));
 app.get('/api/novels/:id/cover',wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||!n.coverAt)return s.sendStatus(404);const b=await coverGet(n.id);if(!b)return s.sendStatus(404);s.set('Content-Type','image/jpeg');s.set('Cache-Control','public, max-age=86400');s.send(b)}));
+app.post('/api/admin/novels/:id/facebook',auth,adminOnly,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||st(n)!=='approved')return s.status(400).json({error:'Only published novels can be posted'});const x=await fbPost(n);x.ok?s.json(x):s.status(400).json({error:x.error})}));
+app.get('/n/:id',(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||st(n)!=='approved')return s.redirect('/');
+ const e=t=>String(t||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const img=n.coverAt?BASE_URL+'/api/novels/'+n.id+'/cover?v='+n.coverAt:BASE_URL+'/icon-512.png';
+ s.set('Content-Type','text/html');s.send('<!doctype html><html><head><meta charset="utf-8"><title>'+e(n.title)+' | NovelNest</title><meta property="og:type" content="book"><meta property="og:site_name" content="NovelNest"><meta property="og:title" content="'+e(n.title)+'"><meta property="og:description" content="'+e((n.desc||'Read the first '+FREE+' chapters free on NovelNest').slice(0,200))+'"><meta property="og:image" content="'+img+'"><meta property="og:url" content="'+BASE_URL+'/n/'+n.id+'"><meta name="twitter:card" content="summary_large_image"><meta http-equiv="refresh" content="0;url=/#n='+n.id+'"></head><body><script>location.replace("/#n='+n.id+'")</script></body></html>')});
 const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now()-864e5).toISOString().slice(0,10);
 app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)&&!adList(q.uid,n.id).includes(i)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
