@@ -42,11 +42,15 @@ const walletOf=uid=>{const mine=new Set(db.novels.filter(n=>n.owner===uid).map(n
 const MAIL_KEY=process.env.BREVO_API_KEY||'',MAIL_FROM=process.env.MAIL_FROM||'';
 const sha=t=>crypto.createHash('sha256').update(t+JWT_SECRET).digest('hex');
 const sendMail=async(to,subject,html)=>{if(!MAIL_KEY||!MAIL_FROM)return false;try{const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':MAIL_KEY,'Content-Type':'application/json',accept:'application/json'},body:JSON.stringify({sender:{name:'NovelNest',email:MAIL_FROM},to:[{email:to}],subject,htmlContent:html})});return r.ok}catch(e){console.error('mail failed',e.message);return false}};
+const PATHM=require('path'),COVERDIR=process.env.COVER_DIR||'covers';
+const coverTbl=()=>pool.query('create table if not exists covers(id text primary key, data bytea not null)');
+const coverPut=async(id,buf)=>{if(pool){await coverTbl();await pool.query('insert into covers(id,data) values($1,$2) on conflict (id) do update set data=excluded.data',[id,buf])}else{fs.mkdirSync(COVERDIR,{recursive:true});fs.writeFileSync(PATHM.join(COVERDIR,id+'.jpg'),buf)}};
+const coverGet=async id=>{if(pool){await coverTbl();const r=await pool.query('select data from covers where id=$1',[id]);return r.rows[0]?r.rows[0].data:null}const f=PATHM.join(COVERDIR,id+'.jpg');return fs.existsSync(f)?fs.readFileSync(f):null};
 const words=t=>(t.trim().match(/\S+/g)||[]).length;
 function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
  if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
  const w=t.trim().split(/\s+/),o=[];for(let i=0;i<w.length;i+=1500)o.push({t:'Chapter '+(o.length+1),x:w.slice(i,i+1500).join(' ')});return o}
-const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length,completed:!!n.completed,status:st(n),note:n.note||''});
+const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length,completed:!!n.completed,status:st(n),note:n.note||'',cover:n.coverAt||0});
 function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))return;db.purchases.push({ref,userId,novelId,amount,at:Date.now(),ledger:true});save()}
 
 function settle(d){const m=d.metadata||{};
@@ -143,6 +147,12 @@ app.post('/api/reset',wrap(async(q,s)=>{const email=String(q.body.email||'').toL
  u.hash=await bcrypt.hash(pw,10);delete u.reset;save();s.json(tok(u))}));
 app.post('/api/password',auth,wrap(async(q,s)=>{if(!await bcrypt.compare(q.body.old||'',q.user.hash))return s.status(400).json({error:'Current password is wrong'});const pw=String(q.body.password||'');if(pw.length<6)return s.status(400).json({error:'New password must be at least 6 characters'});q.user.hash=await bcrypt.hash(pw,10);save();s.json({ok:true})}));
 app.post('/api/admin/reset-password',auth,adminOnly,wrap(async(q,s)=>{const u=db.users.find(x=>x.email===String(q.body.email||'').toLowerCase().trim());if(!u)return s.status(404).json({error:'No user with that email'});const tmp=crypto.randomBytes(5).toString('hex');u.hash=await bcrypt.hash(tmp,10);save();s.json({password:tmp})}));
+app.post('/api/novels/:id/cover',auth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||(n.owner!==q.uid&&!isAdminId(q.uid)))return s.status(403).json({error:'Not allowed'});
+ const m=/^data:image\/jpeg;base64,([A-Za-z0-9+\/=]+)$/.exec(String(q.body.image||''));if(!m)return s.status(400).json({error:'Please choose a picture (JPG or PNG)'});
+ const buf=Buffer.from(m[1],'base64');if(buf.length>400000||buf.length<500)return s.status(400).json({error:'Picture is too large or too small. Choose another.'});
+ if(buf[0]!==0xFF||buf[1]!==0xD8)return s.status(400).json({error:'Not a valid picture'});
+ await coverPut(n.id,buf);n.coverAt=Date.now();save();s.json({ok:true,v:n.coverAt})}));
+app.get('/api/novels/:id/cover',wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||!n.coverAt)return s.sendStatus(404);const b=await coverGet(n.id);if(!b)return s.sendStatus(404);s.set('Content-Type','image/jpeg');s.set('Cache-Control','public, max-age=86400');s.send(b)}));
 const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now()-864e5).toISOString().slice(0,10);
 app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)&&!adList(q.uid,n.id).includes(i)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
