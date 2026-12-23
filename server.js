@@ -23,7 +23,7 @@ const app=express();app.use(express.json({limit:'12mb',verify:(q,s,buf)=>q.raw=b
 const wrap=f=>(q,s)=>Promise.resolve(f(q,s)).catch(e=>{console.error(e);s.status(500).json({error:'Server error'})});
 const auth=(q,s,n)=>{try{q.uid=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET).id;q.user=db.users.find(u=>u.id===q.uid);if(!q.user)throw 0;if(!q.user.seen||Date.now()-q.user.seen>36e5){q.user.seen=Date.now();save()}n()}catch{s.status(401).json({error:'Please log in'})}};
 const optAuth=(q,s,n)=>{try{q.uid=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET).id}catch{}n()};
-const tok=u=>({token:jwt.sign({id:u.id},JWT_SECRET,{expiresIn:'60d'}),user:{id:u.id,name:u.name,email:u.email,payout:!!u.sub}});
+const tok=u=>({token:jwt.sign({id:u.id},JWT_SECRET,{expiresIn:'60d'}),user:{id:u.id,name:u.name,email:u.email,payout:!!(u.bank&&u.bank.number)}});
 const has=(uid,nv,pre)=>uid&&((!pre&&(nv.owner===uid||isAdminId(uid)))||db.purchases.some(p=>p.userId===uid&&p.novelId===nv.id));
 const ADS=process.env.ADS_ENABLED==='true',AD_SECONDS=Math.max(5,+(process.env.AD_SECONDS||50)),AD_DAILY=30,usedAd=new Set();
 const adList=(uid,nid)=>uid?(db.adUnlocks||[]).filter(a=>a.userId===uid&&a.novelId===nid).map(a=>a.ch):[];
@@ -33,12 +33,21 @@ const isAdmin=u=>!!u&&!!ADMIN&&u.email===ADMIN;
 const isAdminId=id=>!!id&&isAdmin(db.users.find(u=>u.id===id));
 const st=n=>n.status||'approved';
 const canSee=(uid,n)=>st(n)==='approved'||n.owner===uid||isAdminId(uid);
+const W_MIN=2000000,W_MAX=20000000;
+const lagosDay=t=>new Date(t+36e5).toISOString().slice(0,10);
+const walletOf=uid=>{const mine=new Set(db.novels.filter(n=>n.owner===uid).map(n=>n.id));const W=db.withdrawals||[];
+ const earned=db.purchases.filter(p=>p.ledger&&mine.has(p.novelId)).reduce((a,p)=>a+Math.floor(p.amount*CREATOR_SHARE/100),0);
+ const sum=f=>W.filter(w=>w.userId===uid&&f(w)).reduce((a,w)=>a+w.amount,0);const paid=sum(w=>w.status==='paid'),pending=sum(w=>w.status==='pending');
+ return{earned,paid,pending,balance:earned-paid-pending}};
+const MAIL_KEY=process.env.BREVO_API_KEY||'',MAIL_FROM=process.env.MAIL_FROM||'';
+const sha=t=>crypto.createHash('sha256').update(t+JWT_SECRET).digest('hex');
+const sendMail=async(to,subject,html)=>{if(!MAIL_KEY||!MAIL_FROM)return false;try{const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':MAIL_KEY,'Content-Type':'application/json',accept:'application/json'},body:JSON.stringify({sender:{name:'NovelNest',email:MAIL_FROM},to:[{email:to}],subject,htmlContent:html})});return r.ok}catch(e){console.error('mail failed',e.message);return false}};
 const words=t=>(t.trim().match(/\S+/g)||[]).length;
 function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
  if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
  const w=t.trim().split(/\s+/),o=[];for(let i=0;i<w.length;i+=1500)o.push({t:'Chapter '+(o.length+1),x:w.slice(i,i+1500).join(' ')});return o}
 const pub=n=>({id:n.id,title:n.title,author:n.author,genre:n.genre,desc:n.desc,chapters:n.chapters.length,completed:!!n.completed,status:st(n),note:n.note||''});
-function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))return;db.purchases.push({ref,userId,novelId,amount,at:Date.now()});save()}
+function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))return;db.purchases.push({ref,userId,novelId,amount,at:Date.now(),ledger:true});save()}
 
 function settle(d){const m=d.metadata||{};
  if(m.type==='edit'){const n=db.novels.find(x=>x.id===m.novelId);if(!n||n.owner!==m.userId||d.amount<EDIT_FEE)return false;
@@ -50,11 +59,13 @@ app.post('/api/register',wrap(async(q,s)=>{const{name,email,password}=q.body;
  const u={id:crypto.randomUUID(),name,email:email.toLowerCase(),hash:await bcrypt.hash(password,10),at:Date.now()};db.users.push(u);save();s.json(tok(u))}));
 app.post('/api/login',wrap(async(q,s)=>{const u=db.users.find(x=>x.email===(q.body.email||'').toLowerCase());
  if(!u||!await bcrypt.compare(q.body.password||'',u.hash))return s.status(400).json({error:'Wrong email or password'});s.json(tok(u))}));
-app.get('/api/banks',wrap(async(q,s)=>{const r=await ps('/bank?country=nigeria');s.json((r.data||[]).map(b=>({name:b.name,code:b.code})))}));
-app.post('/api/payout',auth,wrap(async(q,s)=>{const{bank_code,account_number}=q.body;
- const r=await ps('/subaccount','POST',{business_name:q.user.name,settlement_bank:bank_code,account_number,percentage_charge:100-CREATOR_SHARE}); // percentage_charge = YOUR (platform) share
- if(!r.status)return s.status(400).json({error:r.message||'Could not verify bank account'});
- q.user.sub=r.data.subaccount_code;q.user.subs=[...(q.user.subs||[]),r.data.subaccount_code];q.user.bank={name:r.data.settlement_bank||'Bank',acct:'••••'+String(account_number).slice(-4),holder:r.data.account_name||''};save();s.json({ok:true,account_name:r.data.account_name})}));
+app.get('/api/banks',wrap(async(q,s)=>{const r=await ps('/bank?country=nigeria&perPage=200');s.json((r.data||[]).map(b=>({name:b.name,code:b.code})))}));
+app.post('/api/payout',auth,wrap(async(q,s)=>{const code=String(q.body.bank_code||''),num=String(q.body.account_number||'').replace(/\D/g,'');
+ if(!code||num.length!==10)return s.status(400).json({error:'Enter a valid 10-digit account number'});
+ const r=await ps('/bank/resolve?account_number='+num+'&bank_code='+encodeURIComponent(code));
+ if(!r.status)return s.status(400).json({error:r.message||'Could not verify this bank account'});
+ const bl=await ps('/bank?country=nigeria&perPage=200');const b=(bl.data||[]).find(x=>x.code===code);
+ q.user.bank={name:b?b.name:'Bank',acct:'••••'+num.slice(-4),holder:r.data.account_name||'',code,number:num};save();s.json({ok:true,account_name:r.data.account_name})}));
 app.get('/api/novels',(q,s)=>{const t=(q.query.q||'').toLowerCase();let l=db.novels.filter(n=>st(n)==='approved'&&(!t||[n.title,n.author,n.genre].join(' ').toLowerCase().includes(t)));
  const score=n=>(n.reads||0)+db.purchases.filter(p=>p.novelId===n.id).length*10;
  if(q.query.sort==='popular')l=[...l].sort((a,b)=>score(b)-score(a));s.json(l.map(pub))});
@@ -63,7 +74,7 @@ app.get('/api/novels/:id',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.par
 app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id),i=+q.params.i;
  if(!n||!n.chapters[i]||!canSee(q.uid,n))return s.status(404).json({error:'Not found'});
  if(i>=FREE&&!has(q.uid,n,q.query.pre==='1')&&!adList(q.uid,n.id).includes(i))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}s.json(n.chapters[i])});
-app.post('/api/novels',auth,wrap(async(q,s)=>{if(!q.user.sub)return s.status(400).json({error:'Add your payout bank account first'});
+app.post('/api/novels',auth,wrap(async(q,s)=>{if(!(q.user.bank&&q.user.bank.number))return s.status(400).json({error:'Add your payout bank account first'});
  const{title,genre,desc,text}=q.body;if(!title||!text)return s.status(400).json({error:'Title and text required'});
  const w=words(text);if(w<MIN_WORDS)return s.status(400).json({error:`Your novel has ${w} words. Minimum is ${MIN_WORDS}.`});
  const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than 6 chapters'});
@@ -71,7 +82,7 @@ app.post('/api/novels',auth,wrap(async(q,s)=>{if(!q.user.sub)return s.status(400
 app.post('/api/pay/:id',auth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});if(st(n)!=='approved')return s.status(400).json({error:'This novel is not published yet'});
  if(has(q.uid,n,true))return s.status(400).json({error:'Already unlocked'});
  const ref='nn_'+crypto.randomBytes(10).toString('hex');
- const r=await ps('/transaction/initialize','POST',{email:q.user.email,amount:PRICE,currency:'NGN',reference:ref,callback_url:BASE_URL+'/',subaccount:(db.users.find(u=>u.id===n.owner)||{}).sub||n.sub,metadata:{novelId:n.id,userId:q.uid}});
+ const r=await ps('/transaction/initialize','POST',{email:q.user.email,amount:PRICE,currency:'NGN',reference:ref,callback_url:BASE_URL+'/',metadata:{novelId:n.id,userId:q.uid}});
  if(!r.status)return s.status(400).json({error:r.message});s.json({url:r.data.authorization_url})}));
 app.get('/api/pay/verify/:ref',auth,wrap(async(q,s)=>{const r=await ps('/transaction/verify/'+q.params.ref);const d=r.data;
  if(r.status&&d.status==='success'&&d.metadata?.userId===q.uid){const o=settle(d);if(o)return s.json({ok:true,novelId:o.novelId,type:o.type})}
@@ -108,11 +119,35 @@ app.post('/api/admin/novels/:id/review',auth,adminOnly,(q,s)=>{const n=db.novels
  if(d==='approve'){n.status='approved';n.note=''}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
 app.get('/api/admin/stats',auth,adminOnly,(q,s)=>{const now=Date.now(),D=864e5,U=db.users,c=f=>U.filter(f).length;const gross=db.purchases.reduce((a,p)=>a+p.amount,0)/100;
  s.json({users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
+app.get('/api/wallet',auth,(q,s)=>{const w=walletOf(q.uid),L=(db.withdrawals||[]).filter(x=>x.userId===q.uid).sort((a,b)=>b.at-a.at);const b=q.user.bank;
+ s.json({earned:w.earned/100,paid:w.paid/100,pending:w.pending/100,balance:w.balance/100,min:W_MIN/100,max:W_MAX/100,usedToday:L.some(x=>x.status!=='rejected'&&lagosDay(x.at)===lagosDay(Date.now())),bank:b?{name:b.name,acct:b.acct,holder:b.holder}:null,history:L.slice(0,50).map(x=>({id:x.id,amount:x.amount/100,status:x.status,at:x.at,note:x.note||''}))})});
+app.post('/api/withdraw',auth,(q,s)=>{const amt=Math.round(+q.body.amount*100);if(!(amt>0))return s.status(400).json({error:'Enter an amount'});
+ if(!(q.user.bank&&q.user.bank.number))return s.status(400).json({error:'Add your bank account first'});
+ if(amt<W_MIN)return s.status(400).json({error:'Minimum withdrawal is ₦'+(W_MIN/100).toLocaleString()});
+ if(amt>W_MAX)return s.status(400).json({error:'Maximum withdrawal is ₦'+(W_MAX/100).toLocaleString()+' per day'});
+ const L=db.withdrawals||[];if(L.some(x=>x.userId===q.uid&&x.status!=='rejected'&&lagosDay(x.at)===lagosDay(Date.now())))return s.status(400).json({error:'You can withdraw only once a day. Try again tomorrow.'});
+ if(amt>walletOf(q.uid).balance)return s.status(400).json({error:'That is more than your available balance'});
+ (db.withdrawals=L).push({id:crypto.randomUUID(),userId:q.uid,amount:amt,status:'pending',at:Date.now(),bank:{...q.user.bank}});save();s.json({ok:true})});
+app.get('/api/admin/withdrawals',auth,adminOnly,(q,s)=>s.json((db.withdrawals||[]).filter(w=>w.status==='pending').sort((a,b)=>a.at-b.at).map(w=>({id:w.id,name:(db.users.find(u=>u.id===w.userId)||{}).name,amount:w.amount/100,at:w.at,bank:w.bank}))));
+app.post('/api/admin/withdrawals/:id/:act',auth,adminOnly,(q,s)=>{const w=(db.withdrawals||[]).find(x=>x.id===q.params.id);if(!w||w.status!=='pending')return s.status(404).json({error:'Not found or already handled'});
+ const a=q.params.act;if(a!=='paid'&&a!=='reject')return s.status(400).json({error:'Bad action'});w.status=a==='paid'?'paid':'rejected';w.note=String(q.body.note||'').slice(0,300);w.doneAt=Date.now();save();s.json({ok:true})});
+app.post('/api/forgot',wrap(async(q,s)=>{const email=String(q.body.email||'').toLowerCase().trim();const u=db.users.find(x=>x.email===email);
+ if(!MAIL_KEY||!MAIL_FROM)return s.json({mail:false});
+ if(u&&(!u.reset||Date.now()-u.reset.at>60000)){const code=String(crypto.randomInt(100000,1000000));u.reset={h:sha(code),exp:Date.now()+9e5,tries:0,at:Date.now()};save();
+  await sendMail(u.email,'Your NovelNest reset code','<p>Your password reset code is <b style="font-size:20px">'+code+'</b>. It expires in 15 minutes. If you did not ask for this, ignore this email.</p>')}
+ s.json({mail:true})}));
+app.post('/api/reset',wrap(async(q,s)=>{const email=String(q.body.email||'').toLowerCase().trim(),code=String(q.body.code||'').trim(),pw=String(q.body.password||'');
+ const u=db.users.find(x=>x.email===email);if(!u||!u.reset||Date.now()>u.reset.exp||u.reset.tries>=5)return s.status(400).json({error:'Code is wrong or expired. Request a new one.'});
+ if(pw.length<6)return s.status(400).json({error:'Password must be at least 6 characters'});
+ if(sha(code)!==u.reset.h){u.reset.tries++;save();return s.status(400).json({error:'Code is wrong or expired. Request a new one.'})}
+ u.hash=await bcrypt.hash(pw,10);delete u.reset;save();s.json(tok(u))}));
+app.post('/api/password',auth,wrap(async(q,s)=>{if(!await bcrypt.compare(q.body.old||'',q.user.hash))return s.status(400).json({error:'Current password is wrong'});const pw=String(q.body.password||'');if(pw.length<6)return s.status(400).json({error:'New password must be at least 6 characters'});q.user.hash=await bcrypt.hash(pw,10);save();s.json({ok:true})}));
+app.post('/api/admin/reset-password',auth,adminOnly,wrap(async(q,s)=>{const u=db.users.find(x=>x.email===String(q.body.email||'').toLowerCase().trim());if(!u)return s.status(404).json({error:'No user with that email'});const tmp=crypto.randomBytes(5).toString('hex');u.hash=await bcrypt.hash(tmp,10);save();s.json({password:tmp})}));
 const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now()-864e5).toISOString().slice(0,10);
 app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)&&!adList(q.uid,n.id).includes(i)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
-app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
+app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
 app.get('/api/config',(q,s)=>s.json({whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
 app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET,keyType:(PAYSTACK_SECRET.match(/^(sk|pk)_(live|test)_/)||['none'])[0],...dbInfo}));
 app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(pub)));
