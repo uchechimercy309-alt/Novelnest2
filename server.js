@@ -6,17 +6,18 @@ if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled
 const DB=process.env.DB_PATH||'data.json',DBURL=process.env.DATABASE_URL;
 let db=fs.existsSync(DB)?JSON.parse(fs.readFileSync(DB)):{users:[],novels:[],purchases:[]};
 let pool=null,timer=null;
-const flush=async()=>{timer=null;if(!pool)return fs.writeFileSync(DB,JSON.stringify(db));try{await pool.query('insert into kv(k,v) values($1,$2) on conflict (k) do update set v=excluded.v',['db',JSON.stringify(db)])}catch(e){console.error('DB save failed',e.message)}};
+const flush=async()=>{timer=null;if(!pool)return fs.writeFileSync(DB,JSON.stringify(db));for(let i=0;i<3;i++){try{await pool.query('insert into kv(k,v) values($1,$2) on conflict (k) do update set v=excluded.v',['db',JSON.stringify(db)]);return}catch(e){console.error('DB save failed (try '+(i+1)+'):',e.message);await new Promise(x=>setTimeout(x,1500))}}};
 const save=()=>{if(!pool)return flush();if(!timer)timer=setTimeout(flush,300)};
 let dbInfo={db:false,dbHost:null,dbError:null};
 async function init(){if(!DBURL){console.warn('DATABASE_URL not set: data is kept in a local file and is LOST on restart');dbInfo.dbError='DATABASE_URL not set';return}
  let u=DBURL.replace(/\s+/g,'');const m=u.match(/postgres(?:ql)?:\/\/.*/i);if(m)u=m[0];
  let host;try{host=new URL(u).hostname}catch(e){dbInfo.dbError='DATABASE_URL is not a valid link';console.error(dbInfo.dbError);return}
  dbInfo.dbHost=host;console.log('Database host: '+host);
- try{const{Pool}=require('pg');const p=new Pool({connectionString:u,ssl:{rejectUnauthorized:false},connectionTimeoutMillis:10000});
+ try{const{Pool}=require('pg');const p=new Pool({connectionString:u,ssl:{rejectUnauthorized:false},connectionTimeoutMillis:10000,idleTimeoutMillis:30000,max:5});p.on('error',e=>console.error('DB pool error (ignored):',e.message));
   await p.query('create table if not exists kv(k text primary key, v jsonb not null)');
   const r=await p.query('select v from kv where k=$1',['db']);pool=p;if(r.rows[0])db=r.rows[0].v;else await flush();dbInfo.db=true}
  catch(e){dbInfo.dbError=e.message;console.error('Database connection failed, running WITHOUT saving:',e.message)}}
+process.on('unhandledRejection',e=>console.error('Unhandled rejection:',e&&e.message||e));process.on('uncaughtException',e=>console.error('Uncaught exception:',e&&e.message||e));
 process.on('SIGTERM',async()=>{if(timer)clearTimeout(timer);await flush();process.exit(0)});
 const ps=(p,m='GET',b)=>/^pk_/.test(PAYSTACK_SECRET)?Promise.resolve({status:false,message:'PAYSTACK_SECRET contains the PUBLIC key (pk_). Use the SECRET key that starts with sk_'}):!PAYSTACK_SECRET?Promise.resolve({status:false,message:'Payments are not set up yet (PAYSTACK_SECRET is missing)'}):fetch('https://api.paystack.co'+p,{method:m,headers:{Authorization:'Bearer '+PAYSTACK_SECRET,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
 const app=express();app.use(express.json({limit:'12mb',verify:(q,s,buf)=>q.raw=buf}));
@@ -168,7 +169,7 @@ app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.index
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
 app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
 app.get('/api/config',(q,s)=>s.json({whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
-app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET,keyType:(PAYSTACK_SECRET.match(/^(sk|pk)_(live|test)_/)||['none'])[0],...dbInfo}));
+app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET,keyType:(PAYSTACK_SECRET.match(/^(sk|pk)_(live|test)_/)||['none'])[0],up:Math.round(process.uptime()),...dbInfo}));
 app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(pub)));
 app.post('/api/novels/:id/chapters',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.status(403).json({error:'Only the author can add chapters'});
  const text=(q.body.text||'').trim();if(words(text)<200)return s.status(400).json({error:'Chapter text is too short (200 words minimum)'});
