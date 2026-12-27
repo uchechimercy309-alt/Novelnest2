@@ -1,6 +1,6 @@
 const express=require('express'),fs=require('fs'),crypto=require('crypto'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken');
 const PAYSTACK_SECRET=(process.env.PAYSTACK_SECRET||'').replace(/\s+/g,'').replace(/^["']|["']$/g,''),JWT_SECRET=process.env.JWT_SECRET||crypto.randomBytes(32).toString('hex'),BASE_URL=process.env.BASE_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:3000',PORT=process.env.PORT||3000;
-const PRICE=+(process.env.PRICE_KOBO||300000),FREE=6,MIN_WORDS=30000,CREATOR_SHARE=30;
+const PRICE=+(process.env.PRICE_KOBO||300000),FREE=9,MIN_WORDS=30000,CREATOR_SHARE=30;
 if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled');if(!process.env.JWT_SECRET)console.warn('JWT_SECRET not set: logins reset on every restart');
 // NOTE: JSON file store for simplicity. Move to Postgres before real scale.
 const DB=process.env.DB_PATH||'data.json',DBURL=process.env.DATABASE_URL;
@@ -99,7 +99,7 @@ app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id==
 app.post('/api/novels',auth,wrap(async(q,s)=>{if(!(q.user.bank&&q.user.bank.number))return s.status(400).json({error:'Add your payout bank account first'});
  const{title,genre,desc,text}=q.body;if(!title||!text)return s.status(400).json({error:'Title and text required'});
  const w=words(text);if(w<MIN_WORDS)return s.status(400).json({error:`Your novel has ${w} words. Minimum is ${MIN_WORDS}.`});
- const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than 6 chapters'});
+ const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than '+FREE+' chapters'});
  const n={id:crypto.randomUUID(),title,author:q.user.name,genre,desc:desc||'',owner:q.uid,sub:q.user.sub,chapters:ch,at:Date.now(),status:isAdmin(q.user)?'approved':'pending'};db.novels.unshift(n);save();s.json(pub(n))}));
 app.post('/api/pay/:id',auth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});if(st(n)!=='approved')return s.status(400).json({error:'This novel is not published yet'});
  if(has(q.uid,n,true))return s.status(400).json({error:'Already unlocked'});
