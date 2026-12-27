@@ -70,6 +70,11 @@ function settle(d){const m=d.metadata||{};
  if(m.type==='edit'){const n=db.novels.find(x=>x.id===m.novelId);if(!n||n.owner!==m.userId||d.amount<EDIT_FEE)return false;
   const paid=db.editPaid=db.editPaid||[];if(!paid.includes(d.reference)){paid.push(d.reference);n.status='editing';save()}return{novelId:n.id,type:'edit'}}
  if(m.novelId&&m.userId&&d.amount>=PRICE){grant(d.reference,m.userId,m.novelId,d.amount);return{novelId:m.novelId,type:'unlock'}}return false}
+const vidOf=q=>{const v=String(q.headers['x-visitor']||'');return /^[a-z0-9]{12,40}$/.test(v)?v:''};
+const addReader=(q,n)=>{const v=vidOf(q),uid=q.uid;if(st(n)!=='approved'||uid===n.owner||isAdminId(uid))return;const key=uid||(v&&'v:'+v);if(!key)return;
+ const all=db.readers=db.readers||{},r=all[n.id]=all[n.id]||{};let changed=false;if(uid&&v&&r['v:'+v]){delete r['v:'+v];changed=true}if(!r[key]){r[key]=1;changed=true}if(changed)save()};
+const readerCount=n=>{const set=new Set(Object.keys((db.readers||{})[n.id]||{}));for(const u of db.users)if(u.progress&&u.progress[n.id]!==undefined&&u.id!==n.owner&&!isAdmin(u))set.add(u.id);return set.size};
+app.post('/api/visit',(q,s)=>{const v=vidOf(q);if(v){const all=db.visitors=db.visitors||{},now=Date.now();if(all[v]?now-all[v]>36e5:Object.keys(all).length<100000){all[v]=now;save()}}s.json({ok:true})});
 app.post('/api/register',wrap(async(q,s)=>{const{name,email,password}=q.body;
  if(!name||!email||!password||password.length<6)return s.status(400).json({error:'Name, email and a 6+ character password required'});
  if(db.users.some(u=>u.email===email.toLowerCase()))return s.status(400).json({error:'Email already registered'});
@@ -90,7 +95,7 @@ app.get('/api/novels/:id',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.par
  s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n,q.query.pre==='1'),price:PRICE,mine:n.owner===q.uid,isAdmin:isAdminId(q.uid),editFee:EDIT_FEE,inLib:!!(q.uid&&((db.users.find(u=>u.id===q.uid)||{}).lib||[]).includes(n.id)),ads:ADS,adList:adList(q.uid,n.id),adNext:q.uid?adNext(q.uid,n):-1,words:(n.owner===q.uid||isAdminId(q.uid))?n.chapters.reduce((a,c)=>a+words(c.x),0):0,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
 app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id),i=+q.params.i;
  if(!n||!n.chapters[i]||!canSee(q.uid,n))return s.status(404).json({error:'Not found'});
- if(i>=FREE&&!has(q.uid,n,q.query.pre==='1')&&!adList(q.uid,n.id).includes(i))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}s.json(n.chapters[i])});
+ if(i>=FREE&&!has(q.uid,n,q.query.pre==='1')&&!adList(q.uid,n.id).includes(i))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}addReader(q,n);s.json(n.chapters[i])});
 app.post('/api/novels',auth,wrap(async(q,s)=>{if(!(q.user.bank&&q.user.bank.number))return s.status(400).json({error:'Add your payout bank account first'});
  const{title,genre,desc,text}=q.body;if(!title||!text)return s.status(400).json({error:'Title and text required'});
  const w=words(text);if(w<MIN_WORDS)return s.status(400).json({error:`Your novel has ${w} words. Minimum is ${MIN_WORDS}.`});
@@ -135,7 +140,8 @@ app.get('/api/admin/pending',auth,adminOnly,(q,s)=>s.json(db.novels.filter(n=>['
 app.post('/api/admin/novels/:id/review',auth,adminOnly,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});const d=q.body.decision;
  if(d==='approve'){n.status='approved';n.note='';if(!n.fbPost&&FB_ID&&FB_TOKEN)fbPost(n).then(x=>{if(!x.ok)console.error('Facebook post failed:',x.error)})}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
 app.get('/api/admin/stats',auth,adminOnly,(q,s)=>{const now=Date.now(),D=864e5,U=db.users,c=f=>U.filter(f).length;const gross=db.purchases.reduce((a,p)=>a+p.amount,0)/100;
- s.json({users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
+ const V=Object.values(db.visitors||{});const readers=db.novels.filter(n=>st(n)==='approved').map(n=>({title:n.title,readers:readerCount(n)})).sort((a,b)=>b.readers-a.readers);
+ s.json({visitors:V.length,visitors24:V.filter(t=>t>now-D).length,visitors7:V.filter(t=>t>now-7*D).length,readers,users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
 app.get('/api/wallet',auth,(q,s)=>{const w=walletOf(q.uid),L=(db.withdrawals||[]).filter(x=>x.userId===q.uid).sort((a,b)=>b.at-a.at);const b=q.user.bank;
  s.json({earned:w.earned/100,paid:w.paid/100,pending:w.pending/100,balance:w.balance/100,min:W_MIN/100,max:W_MAX/100,usedToday:L.some(x=>x.status!=='rejected'&&lagosDay(x.at)===lagosDay(Date.now())),bank:b?{name:b.name,acct:b.acct,holder:b.holder}:null,history:L.slice(0,50).map(x=>({id:x.id,amount:x.amount/100,status:x.status,at:x.at,note:x.note||''}))})});
 app.post('/api/withdraw',auth,(q,s)=>{const amt=Math.round(+q.body.amount*100);if(!(amt>0))return s.status(400).json({error:'Enter an amount'});
