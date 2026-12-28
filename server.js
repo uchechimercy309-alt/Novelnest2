@@ -1,6 +1,6 @@
 const express=require('express'),fs=require('fs'),crypto=require('crypto'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken');
 const PAYSTACK_SECRET=(process.env.PAYSTACK_SECRET||'').replace(/\s+/g,'').replace(/^["']|["']$/g,''),JWT_SECRET=process.env.JWT_SECRET||crypto.randomBytes(32).toString('hex'),BASE_URL=process.env.BASE_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:3000',PORT=process.env.PORT||3000;
-const PRICE=+(process.env.PRICE_KOBO||300000),FREE=9,MIN_WORDS=30000,CREATOR_SHARE=30;
+const PRICE=+(process.env.PRICE_KOBO||300000),FREE=6,MIN_WORDS=30000,CREATOR_SHARE=30;
 if(!PAYSTACK_SECRET)console.warn('PAYSTACK_SECRET not set: payments are disabled');if(!process.env.JWT_SECRET)console.warn('JWT_SECRET not set: logins reset on every restart');
 // NOTE: JSON file store for simplicity. Move to Postgres before real scale.
 const DB=process.env.DB_PATH||'data.json',DBURL=process.env.DATABASE_URL;
@@ -59,6 +59,33 @@ async function aiCall(system,user,max){if(!AI_KEY)throw new Error('The AI editor
  const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'x-api-key':AI_KEY,'anthropic-version':'2023-06-01','content-type':'application/json'},body:JSON.stringify({model:AI_MODEL,max_tokens:max,system,messages:[{role:'user',content:user}]})});
  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error((j.error&&j.error.message)||'AI request failed ('+r.status+')');
  const t=(j.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');if(!t)throw new Error('The AI returned nothing');return{text:t,stop:j.stop_reason}}
+let anReady=false;const anTbl=async()=>{if(anReady)return;await pool.query('create table if not exists visits(day text not null, vid text not null, views int not null default 1, primary key(day,vid))');await pool.query('create table if not exists novel_readers(novel_id text not null, rid text not null, views int not null default 0, first_at bigint not null, last_at bigint not null, primary key(novel_id,rid))');anReady=true};
+const anMem=()=>db.an=db.an||{visits:{},readers:{}};
+async function recVisit(vid){const day=lagosDay(Date.now());if(pool){await anTbl();await pool.query('insert into visits(day,vid,views) values($1,$2,1) on conflict (day,vid) do update set views=visits.views+1',[day,vid])}else{const m=anMem(),d=(m.visits[day]=m.visits[day]||{});d[vid]=(d[vid]||0)+1;save()}}
+async function recRead(nid,rid){const now=Date.now();if(pool){await anTbl();await pool.query('insert into novel_readers(novel_id,rid,views,first_at,last_at) values($1,$2,1,$3,$3) on conflict (novel_id,rid) do update set views=novel_readers.views+1,last_at=$3',[nid,rid,now])}else{const m=anMem(),r=(m.readers[nid]=m.readers[nid]||{}),x=r[rid]||(r[rid]={v:0,f:now});x.v++;x.l=now;save()}}
+async function visitStats(){const now=Date.now(),dayN=n=>lagosDay(now-n*864e5),out={};
+ if(pool){await anTbl();const one=async d=>{const r=(await pool.query(d?'select count(distinct vid)::int as u, coalesce(sum(views),0)::int as v from visits where day>=$1':'select count(distinct vid)::int as u, coalesce(sum(views),0)::int as v from visits',d?[d]:[])).rows[0];return{visitors:r.u,visits:r.v}};
+  out.today=await one(dayN(0));out.d7=await one(dayN(6));out.d30=await one(dayN(29));out.all=await one(null);
+  out.trend=(await pool.query('select day, count(*)::int as u, coalesce(sum(views),0)::int as v from visits where day>=$1 group by day order by day desc',[dayN(13)])).rows.map(r=>({day:r.day,visitors:r.u,visits:r.v}))}
+ else{const V=anMem().visits,agg=d=>{const ids=new Set();let v=0;for(const k of Object.keys(V))if(!d||k>=d)for(const[i,c]of Object.entries(V[k])){ids.add(i);v+=c}return{visitors:ids.size,visits:v}};
+  out.today=agg(dayN(0));out.d7=agg(dayN(6));out.d30=agg(dayN(29));out.all=agg(null);
+  out.trend=Object.keys(V).filter(k=>k>=dayN(13)).sort().reverse().map(k=>({day:k,visitors:Object.keys(V[k]).length,visits:Object.values(V[k]).reduce((a,b)=>a+b,0)}))}
+ return out}
+async function readerStats(ids){const out={};if(!ids.length)return out;
+ if(pool){await anTbl();const rows=(await pool.query('select novel_id, count(*)::int as readers, coalesce(sum(views),0)::int as views, (count(*) filter (where last_at>$2))::int as r7 from novel_readers where novel_id = any($1::text[]) group by novel_id',[ids,Date.now()-7*864e5])).rows;for(const x of rows)out[x.novel_id]={readers:x.readers,views:x.views,r7:x.r7}}
+ else{const R=anMem().readers,w=Date.now()-7*864e5;for(const id of ids){const rr=R[id];if(rr){const xs=Object.values(rr);out[id]={readers:xs.length,views:xs.reduce((a,x)=>a+x.v,0),r7:xs.filter(x=>x.l>w).length}}}}
+ return out}
+const GOOGLE_CLIENT_ID=(process.env.GOOGLE_CLIENT_ID||'').trim();
+let gCerts={keys:[],at:0};
+async function googleKeys(force){if(!force&&Date.now()-gCerts.at<36e5&&gCerts.keys.length)return gCerts.keys;const r=await fetch('https://www.googleapis.com/oauth2/v3/certs');const j=await r.json();gCerts={keys:j.keys||[],at:Date.now()};return gCerts.keys}
+const b64u=t=>Buffer.from(String(t).replace(/-/g,'+').replace(/_/g,'/'),'base64');
+async function verifyGoogle(tok){const p=String(tok||'').split('.');if(p.length!==3)throw new Error('Bad token');
+ const head=JSON.parse(b64u(p[0]).toString()),pay=JSON.parse(b64u(p[1]).toString());if(head.alg!=='RS256')throw new Error('Bad algorithm');
+ let jwk=(await googleKeys()).find(k=>k.kid===head.kid);if(!jwk)jwk=(await googleKeys(true)).find(k=>k.kid===head.kid);if(!jwk)throw new Error('Unknown Google key');
+ if(!crypto.verify('RSA-SHA256',Buffer.from(p[0]+'.'+p[1]),crypto.createPublicKey({key:jwk,format:'jwk'}),b64u(p[2])))throw new Error('Bad signature');
+ if(pay.iss!=='https://accounts.google.com'&&pay.iss!=='accounts.google.com')throw new Error('Wrong issuer');
+ if(pay.aud!==GOOGLE_CLIENT_ID)throw new Error('Wrong app');if(!(pay.exp*1000>Date.now()))throw new Error('Token expired');
+ if(!pay.sub||!pay.email||!(pay.email_verified===true||pay.email_verified==='true'))throw new Error('Email not verified');return pay}
 const words=t=>(t.trim().match(/\S+/g)||[]).length;
 function split(t){const m=[...t.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)];
  if(m.length>=2)return m.map((a,i)=>({t:a[0].trim(),x:t.slice(a.index+a[0].length,m[i+1]?m[i+1].index:undefined).trim()}));
@@ -68,13 +95,8 @@ function grant(ref,userId,novelId,amount){if(db.purchases.some(p=>p.ref===ref))r
 
 function settle(d){const m=d.metadata||{};
  if(m.type==='edit'){const n=db.novels.find(x=>x.id===m.novelId);if(!n||n.owner!==m.userId||d.amount<EDIT_FEE)return false;
-  const paid=db.editPaid=db.editPaid||[];if(!paid.includes(d.reference)){paid.push(d.reference);(db.editLog=db.editLog||[]).push({ref:d.reference,userId:m.userId,novelId:m.novelId,amount:d.amount,at:Date.now()});n.status='editing';save()}return{novelId:n.id,type:'edit'}}
+  const paid=db.editPaid=db.editPaid||[];if(!paid.includes(d.reference)){paid.push(d.reference);n.status='editing';save()}return{novelId:n.id,type:'edit'}}
  if(m.novelId&&m.userId&&d.amount>=PRICE){grant(d.reference,m.userId,m.novelId,d.amount);return{novelId:m.novelId,type:'unlock'}}return false}
-const vidOf=q=>{const v=String(q.headers['x-visitor']||'');return /^[a-z0-9]{12,40}$/.test(v)?v:''};
-const addReader=(q,n)=>{const v=vidOf(q),uid=q.uid;if(st(n)!=='approved'||uid===n.owner||isAdminId(uid))return;const key=uid||(v&&'v:'+v);if(!key)return;
- const all=db.readers=db.readers||{},r=all[n.id]=all[n.id]||{};let changed=false;if(uid&&v&&r['v:'+v]){delete r['v:'+v];changed=true}if(!r[key]){r[key]=1;changed=true}if(changed)save()};
-const readerCount=n=>{const set=new Set(Object.keys((db.readers||{})[n.id]||{}));for(const u of db.users)if(u.progress&&u.progress[n.id]!==undefined&&u.id!==n.owner&&!isAdmin(u))set.add(u.id);return set.size};
-app.post('/api/visit',(q,s)=>{const v=vidOf(q);if(v){const all=db.visitors=db.visitors||{},now=Date.now();if(all[v]?now-all[v]>36e5:Object.keys(all).length<100000){all[v]=now;save()}}s.json({ok:true})});
 app.post('/api/register',wrap(async(q,s)=>{const{name,email,password}=q.body;
  if(!name||!email||!password||password.length<6)return s.status(400).json({error:'Name, email and a 6+ character password required'});
  if(db.users.some(u=>u.email===email.toLowerCase()))return s.status(400).json({error:'Email already registered'});
@@ -92,14 +114,14 @@ app.get('/api/novels',(q,s)=>{const t=(q.query.q||'').toLowerCase();let l=db.nov
  const score=n=>(n.reads||0)+db.purchases.filter(p=>p.novelId===n.id).length*10;
  if(q.query.sort==='popular')l=[...l].sort((a,b)=>score(b)-score(a));s.json(l.map(pub))});
 app.get('/api/novels/:id',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||!canSee(q.uid,n))return s.status(404).json({error:'Not found'});
- s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n,q.query.pre==='1'),price:PRICE,mine:n.owner===q.uid,isAdmin:isAdminId(q.uid),editFee:EDIT_FEE,inLib:!!(q.uid&&((db.users.find(u=>u.id===q.uid)||{}).lib||[]).includes(n.id)),ads:ADS,adList:adList(q.uid,n.id),adNext:q.uid?adNext(q.uid,n):-1,readers:(n.owner===q.uid||isAdminId(q.uid))&&st(n)==='approved'?readerCount(n):null,words:(n.owner===q.uid||isAdminId(q.uid))?n.chapters.reduce((a,c)=>a+words(c.x),0):0,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
+ s.json({...pub(n),titles:n.chapters.map(c=>c.t),free:FREE,unlocked:!!has(q.uid,n,q.query.pre==='1'),price:PRICE,mine:n.owner===q.uid,isAdmin:isAdminId(q.uid),editFee:EDIT_FEE,inLib:!!(q.uid&&((db.users.find(u=>u.id===q.uid)||{}).lib||[]).includes(n.id)),ads:ADS,adList:adList(q.uid,n.id),adNext:q.uid?adNext(q.uid,n):-1,words:(n.owner===q.uid||isAdminId(q.uid))?n.chapters.reduce((a,c)=>a+words(c.x),0):0,progress:((db.users.find(u=>u.id===q.uid)||{}).progress||{})[n.id]||0})});
 app.get('/api/novels/:id/ch/:i',optAuth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id),i=+q.params.i;
  if(!n||!n.chapters[i]||!canSee(q.uid,n))return s.status(404).json({error:'Not found'});
- if(i>=FREE&&!has(q.uid,n,q.query.pre==='1')&&!adList(q.uid,n.id).includes(i))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}addReader(q,n);s.json(n.chapters[i])});
+ if(i>=FREE&&!has(q.uid,n,q.query.pre==='1')&&!adList(q.uid,n.id).includes(i))return s.status(402).json({error:'Locked',price:PRICE});if(i===0){n.reads=(n.reads||0)+1;save()}{const rid=q.uid||(q.headers['x-vid']?'v:'+sha(String(q.headers['x-vid'])).slice(0,20):null);if(rid&&q.uid!==n.owner)recRead(n.id,rid).catch(e=>console.error('read log failed:',e.message))}s.json(n.chapters[i])});
 app.post('/api/novels',auth,wrap(async(q,s)=>{if(!(q.user.bank&&q.user.bank.number))return s.status(400).json({error:'Add your payout bank account first'});
  const{title,genre,desc,text}=q.body;if(!title||!text)return s.status(400).json({error:'Title and text required'});
  const w=words(text);if(w<MIN_WORDS)return s.status(400).json({error:`Your novel has ${w} words. Minimum is ${MIN_WORDS}.`});
- const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than '+FREE+' chapters'});
+ const ch=split(text);if(ch.length<=FREE)return s.status(400).json({error:'Needs more than 6 chapters'});
  const n={id:crypto.randomUUID(),title,author:q.user.name,genre,desc:desc||'',owner:q.uid,sub:q.user.sub,chapters:ch,at:Date.now(),status:isAdmin(q.user)?'approved':'pending'};db.novels.unshift(n);save();s.json(pub(n))}));
 app.post('/api/pay/:id',auth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});if(st(n)!=='approved')return s.status(400).json({error:'This novel is not published yet'});
  if(has(q.uid,n,true))return s.status(400).json({error:'Already unlocked'});
@@ -113,7 +135,7 @@ app.post('/api/webhook',(q,s)=>{const h=crypto.createHmac('sha512',PAYSTACK_SECR
  if(h!==q.headers['x-paystack-signature'])return s.sendStatus(401);
  const e=q.body;if(e.event==='charge.success')settle(e.data);s.sendStatus(200)});
 app.get('/api/earnings',auth,(q,s)=>{const l=db.novels.filter(n=>n.owner===q.uid).map(n=>{const c=db.purchases.filter(p=>p.novelId===n.id),g=c.reduce((a,p)=>a+p.amount,0);
- return{title:n.title,ads:(db.adUnlocks||[]).filter(a=>a.novelId===n.id).length,sales:c.length,gross:g/100,share:g*CREATOR_SHARE/10000}});const ids=new Map(db.novels.filter(n=>n.owner===q.uid).map(n=>[n.id,n.title]));s.json({novels:l,total:l.reduce((a,x)=>a+x.share,0),bank:q.user.bank||null,history:db.purchases.filter(p=>ids.has(p.novelId)).sort((a,b)=>b.at-a.at).slice(0,50).map(p=>({title:ids.get(p.novelId),share:p.amount*CREATOR_SHARE/10000,at:p.at}))})});
+ return{id:n.id,title:n.title,ads:(db.adUnlocks||[]).filter(a=>a.novelId===n.id).length,sales:c.length,gross:g/100,share:g*CREATOR_SHARE/10000}});const ids=new Map(db.novels.filter(n=>n.owner===q.uid).map(n=>[n.id,n.title]));s.json({novels:l,total:l.reduce((a,x)=>a+x.share,0),bank:q.user.bank||null,history:db.purchases.filter(p=>ids.has(p.novelId)).sort((a,b)=>b.at-a.at).slice(0,50).map(p=>({title:ids.get(p.novelId),share:p.amount*CREATOR_SHARE/10000,at:p.at}))})});
 app.get('/api/withdrawals',auth,wrap(async(q,s)=>{const subs=q.user.subs||(q.user.sub?[q.user.sub]:[]);const list=[];let note='';
  for(const c of subs){const x=await ps('/settlement?perPage=50&subaccount='+encodeURIComponent(c));if(x.status)list.push(...(x.data||[]).map(d=>({id:d.id,status:d.status,amount:(d.total_amount||0)/100,date:d.settlement_date})));else note=x.message||''}
  list.sort((a,b)=>new Date(b.date)-new Date(a.date));s.json({list,note})}));
@@ -140,14 +162,7 @@ app.get('/api/admin/pending',auth,adminOnly,(q,s)=>s.json(db.novels.filter(n=>['
 app.post('/api/admin/novels/:id/review',auth,adminOnly,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});const d=q.body.decision;
  if(d==='approve'){n.status='approved';n.note='';if(!n.fbPost&&FB_ID&&FB_TOKEN)fbPost(n).then(x=>{if(!x.ok)console.error('Facebook post failed:',x.error)})}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
 app.get('/api/admin/stats',auth,adminOnly,(q,s)=>{const now=Date.now(),D=864e5,U=db.users,c=f=>U.filter(f).length;const gross=db.purchases.reduce((a,p)=>a+p.amount,0)/100;
- const V=Object.values(db.visitors||{});const readers=db.novels.filter(n=>st(n)==='approved').map(n=>({title:n.title,readers:readerCount(n)})).sort((a,b)=>b.readers-a.readers);
- s.json({visitors:V.length,visitors24:V.filter(t=>t>now-D).length,visitors7:V.filter(t=>t>now-7*D).length,readers,users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
-app.get('/api/admin/transactions',auth,adminOnly,(q,s)=>{const t=String(q.query.q||'').toLowerCase().trim(),lim=Math.min(5000,Math.max(1,+q.query.limit||50));
- const U=new Map(db.users.map(u=>[u.id,u])),N=new Map(db.novels.map(n=>[n.id,n.title]));
- const row=(type,x,status)=>{const u=U.get(x.userId)||{};return{type,name:u.name||'Deleted user',email:u.email||'',novel:x.novelId?N.get(x.novelId)||'Removed novel':'',amount:x.amount/100,at:x.at,ref:x.ref||'',status}};
- const all=[...db.purchases.map(p=>row('Unlock',p,'paid')),...(db.editLog||[]).map(e=>row('Editing fee',e,'paid')),...(db.withdrawals||[]).map(w=>row('Withdrawal',w,w.status))].filter(x=>!t||[x.type,x.name,x.email,x.novel,x.ref,x.status].join(' ').toLowerCase().includes(t)).sort((a,b)=>b.at-a.at);
- const sum=f=>all.filter(f).reduce((a,x)=>a+x.amount,0);
- s.json({total:all.length,received:sum(x=>x.type!=='Withdrawal'),paidOut:sum(x=>x.type==='Withdrawal'&&x.status==='paid'),pending:sum(x=>x.status==='pending'),list:all.slice(0,lim)})});
+ s.json({users:U.length,new24:c(u=>u.at>now-D),new7:c(u=>u.at>now-7*D),active24:c(u=>u.seen>now-D),active7:c(u=>u.seen>now-7*D),writers:new Set(db.novels.map(x=>x.owner)).size,novels:db.novels.length,published:db.novels.filter(x=>st(x)==='approved').length,pending:db.novels.filter(x=>['pending','editing'].includes(st(x))).length,unlocks:db.purchases.length,gross,platform:gross*(100-CREATOR_SHARE)/100,editFees:(db.editPaid||[]).length,adViews:(db.adUnlocks||[]).length})});
 app.get('/api/wallet',auth,(q,s)=>{const w=walletOf(q.uid),L=(db.withdrawals||[]).filter(x=>x.userId===q.uid).sort((a,b)=>b.at-a.at);const b=q.user.bank;
  s.json({earned:w.earned/100,paid:w.paid/100,pending:w.pending/100,balance:w.balance/100,min:W_MIN/100,max:W_MAX/100,usedToday:L.some(x=>x.status!=='rejected'&&lagosDay(x.at)===lagosDay(Date.now())),bank:b?{name:b.name,acct:b.acct,holder:b.holder}:null,history:L.slice(0,50).map(x=>({id:x.id,amount:x.amount/100,status:x.status,at:x.at,note:x.note||''}))})});
 app.post('/api/withdraw',auth,(q,s)=>{const amt=Math.round(+q.body.amount*100);if(!(amt>0))return s.status(400).json({error:'Enter an amount'});
@@ -203,14 +218,27 @@ app.get('/api/admin/users',auth,adminOnly,(q,s)=>{const t=String(q.query.q||'').
 app.get('/api/admin/users.csv',auth,adminOnly,(q,s)=>{const cell=v=>{v=String(v==null?'':v);if(/^[=+\-@\t\r]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'};
  const rows=[['Name','Email','Joined','Last active','Writer'],...db.users.slice().sort((a,b)=>(b.at||0)-(a.at||0)).map(u=>{const x=userRow(u);return[x.name,x.email,x.at?new Date(x.at).toISOString():'',x.seen?new Date(x.seen).toISOString():'',x.writer?'yes':'no']})];
  s.set('Content-Type','text/csv; charset=utf-8');s.set('Content-Disposition','attachment; filename="novelnest-users.csv"');s.send('\ufeff'+rows.map(x=>x.map(cell).join(',')).join('\r\n'))});
+const visitSeen=new Map();
+app.post('/api/visit',(q,s)=>{const v=String((q.body&&q.body.v)||'');if(!/^[A-Za-z0-9-]{16,64}$/.test(v))return s.sendStatus(204);const id=sha(v).slice(0,20),now=Date.now(),t=visitSeen.get(id);
+ if(!t||now-t>18e5){visitSeen.set(id,now);if(visitSeen.size>50000)for(const[k,x]of visitSeen)if(now-x>18e5)visitSeen.delete(k);recVisit(id).catch(e=>console.error('visit log failed:',e.message))}
+ s.sendStatus(204)});
+app.get('/api/admin/visits',auth,adminOnly,wrap(async(q,s)=>{const vs=await visitStats(),pubd=db.novels.filter(n=>st(n)==='approved'),rs=await readerStats(pubd.map(n=>n.id));
+ const top=pubd.map(n=>({id:n.id,title:n.title,author:n.author,...(rs[n.id]||{readers:0,views:0,r7:0})})).sort((a,b)=>b.readers-a.readers||b.views-a.views).slice(0,15);s.json({...vs,top})}));
+app.get('/api/my-readers',auth,wrap(async(q,s)=>s.json(await readerStats(db.novels.filter(n=>n.owner===q.uid).map(n=>n.id)))));
+app.post('/api/google',wrap(async(q,s)=>{if(!GOOGLE_CLIENT_ID)return s.status(400).json({error:'Google login is not set up yet'});
+ let p;try{p=await verifyGoogle(q.body.credential)}catch(e){console.error('Google login rejected:',e.message);return s.status(400).json({error:'Google sign-in failed. Please try again.'})}
+ const email=String(p.email).toLowerCase();let u=db.users.find(x=>x.google===p.sub)||db.users.find(x=>x.email===email);
+ if(u){if(!u.google){u.google=p.sub;save()}}
+ else{u={id:crypto.randomUUID(),name:String(p.name||email.split('@')[0]).slice(0,80),email,hash:await bcrypt.hash(crypto.randomBytes(24).toString('hex'),10),at:Date.now(),google:p.sub};db.users.push(u);save()}
+ s.json(tok(u))}));
 const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now()-864e5).toISOString().slice(0,10);
 app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)&&!adList(q.uid,n.id).includes(i)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
 app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),usersN:isAdmin(q.user)?db.users.length:0,pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
-app.get('/api/config',(q,s)=>s.json({whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,ai:!!AI_KEY,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
+app.get('/api/config',(q,s)=>s.json({whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,ai:!!AI_KEY,googleClientId:GOOGLE_CLIENT_ID,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
 app.get('/api/health',(q,s)=>s.json({ok:true,payments:!!PAYSTACK_SECRET,keyType:(PAYSTACK_SECRET.match(/^(sk|pk)_(live|test)_/)||['none'])[0],up:Math.round(process.uptime()),facebook:{pageId:!!FB_ID,token:!!FB_TOKEN,varsSeen:Object.keys(process.env).filter(k=>/FB|FACEBOOK|PAGE/i.test(k))},...dbInfo}));
-app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(n=>({...pub(n),readers:readerCount(n)}))));
+app.get('/api/mine',auth,(q,s)=>s.json(db.novels.filter(n=>n.owner===q.uid).map(pub)));
 app.post('/api/novels/:id/chapters',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.status(403).json({error:'Only the author can add chapters'});
  const text=(q.body.text||'').trim();if(words(text)<200)return s.status(400).json({error:'Chapter text is too short (200 words minimum)'});
  const multi=[...text.matchAll(/^\s*chapter\s+\d+[^\n]*$/gim)].length>=2;
