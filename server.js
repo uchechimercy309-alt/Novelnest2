@@ -45,7 +45,7 @@ const walletOf=uid=>{const mine=new Set(db.novels.filter(n=>n.owner===uid).map(n
  return{earned,paid,pending,balance:earned-paid-pending}};
 const MAIL_KEY=process.env.BREVO_API_KEY||'',MAIL_FROM=process.env.MAIL_FROM||'';
 const sha=t=>crypto.createHash('sha256').update(t+JWT_SECRET).digest('hex');
-const sendMail=async(to,subject,html)=>{if(!MAIL_KEY||!MAIL_FROM)return false;try{const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':MAIL_KEY,'Content-Type':'application/json',accept:'application/json'},body:JSON.stringify({sender:{name:'NovelNest',email:MAIL_FROM},to:[{email:to}],subject,htmlContent:html})});return r.ok}catch(e){console.error('mail failed',e.message);return false}};
+const sendMail=async(to,subject,html)=>{if(!MAIL_KEY||!MAIL_FROM)return false;try{const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':MAIL_KEY,'Content-Type':'application/json',accept:'application/json'},body:JSON.stringify({sender:{name:'Novelness',email:MAIL_FROM},to:[{email:to}],subject,htmlContent:html})});return r.ok}catch(e){console.error('mail failed',e.message);return false}};
 const PATHM=require('path'),COVERDIR=process.env.COVER_DIR||'covers';
 const coverTbl=()=>pool.query('create table if not exists covers(id text primary key, data bytea not null)');
 const coverPut=async(id,buf)=>{if(pool){await coverTbl();await pool.query('insert into covers(id,data) values($1,$2) on conflict (id) do update set data=excluded.data',[id,buf])}else{fs.mkdirSync(COVERDIR,{recursive:true});fs.writeFileSync(PATHM.join(COVERDIR,id+'.jpg'),buf)}};
@@ -53,7 +53,7 @@ const coverGet=async id=>{if(pool){await coverTbl();const r=await pool.query('se
 const envGet=(...names)=>{for(const k of Object.keys(process.env)){if(names.includes(k.trim().toUpperCase())){const v=String(process.env[k]).replace(/\s+/g,'').replace(/^["']|["']$/g,'');if(v)return v}}return''};
 const FB_ID=envGet('FB_PAGE_ID','FACEBOOK_PAGE_ID','FB_PAGEID','FB_ID'),FB_TOKEN=envGet('FB_PAGE_TOKEN','FACEBOOK_PAGE_TOKEN','FB_PAGE_ACCESS_TOKEN','FB_ACCESS_TOKEN','FB_TOKEN'),FB_VER=envGet('FB_API_VERSION')||'v25.0';
 async function fbPost(n){if(!FB_ID||!FB_TOKEN)return{ok:false,error:'Facebook is not connected. Missing in Render: '+[!FB_ID&&'FB_PAGE_ID',!FB_TOKEN&&'FB_PAGE_TOKEN'].filter(Boolean).join(' and ')+'. Open /api/health to see what the server can read.'};
- try{const body=new URLSearchParams({message:'📖 New on NovelNest: "'+n.title+'" by '+n.author+(n.genre?' ('+n.genre+')':'')+'\n\n'+String(n.desc||'').slice(0,300)+'\n\nRead the first '+FREE+' chapters free!',link:BASE_URL+'/n/'+n.id,access_token:FB_TOKEN});
+ try{const body=new URLSearchParams({message:'📖 New on Novelness: "'+n.title+'" by '+n.author+(n.genre?' ('+n.genre+')':'')+'\n\n'+String(n.desc||'').slice(0,300)+'\n\nRead the first '+FREE+' chapters free!',link:BASE_URL+'/n/'+n.id,access_token:FB_TOKEN});
   const r=await fetch('https://graph.facebook.com/'+FB_VER+'/'+FB_ID+'/feed',{method:'POST',body});const j=await r.json();
   if(!r.ok||j.error)return{ok:false,error:(j.error&&j.error.message)||'Facebook refused the post'};n.fbPost=j.id;save();return{ok:true,id:j.id}}catch(e){return{ok:false,error:e.message}}}
 const AI_KEY=process.env.ANTHROPIC_API_KEY||'',AI_MODEL=process.env.AI_MODEL||'claude-haiku-5-5',AI_DAILY=+(process.env.AI_DAILY_LIMIT||40);
@@ -162,11 +162,11 @@ async function pp(path,body,method){const t=await fetch(PP_API+'/v1/oauth2/token
  return fetch(PP_API+path,{method:method||'POST',headers:{Authorization:'Bearer '+t.access_token,'Content-Type':'application/json'},body:body&&JSON.stringify(body)}).then(r=>r.json())}
 app.post('/api/paypal/create',auth,wrap(async(q,s)=>{if(!PP_ON)return s.status(400).json({error:'PayPal is not set up yet'});
  let o;if(q.body.stars!==undefined){const stars=+q.body.stars;if(!STAR_PACKS.includes(stars))return s.status(400).json({error:'Choose a star pack'});
-  o={type:'stars',stars,cents:stars*10,kobo:stars*STAR_KOBO,novelId:db.novels.some(n=>n.id===q.body.novelId)?q.body.novelId:null,label:stars+' NovelNest stars'}}
+  o={type:'stars',stars,cents:stars*10,kobo:stars*STAR_KOBO,novelId:db.novels.some(n=>n.id===q.body.novelId)?q.body.novelId:null,label:stars+' Novelness stars'}}
  else{const n=db.novels.find(x=>x.id===q.body.novelId);if(!n||st(n)!=='approved')return s.status(404).json({error:'This novel is not published yet'});
   if(has(q.uid,n,true))return s.status(400).json({error:'Already unlocked'});
-  o={type:'unlock',cents:Math.ceil(PRICE/USD_NGN),kobo:PRICE,novelId:n.id,label:'Unlock a novel on NovelNest'}}
- const r=await pp('/v2/checkout/orders',{intent:'CAPTURE',purchase_units:[{description:o.label,amount:{currency_code:'USD',value:(o.cents/100).toFixed(2)}}],application_context:{brand_name:'NovelNest',user_action:'PAY_NOW',shipping_preference:'NO_SHIPPING',return_url:BASE_URL+'/?paypal=1',cancel_url:BASE_URL+'/?paypal=0'}});
+  o={type:'unlock',cents:Math.ceil(PRICE/USD_NGN),kobo:PRICE,novelId:n.id,label:'Unlock a novel on Novelness'}}
+ const r=await pp('/v2/checkout/orders',{intent:'CAPTURE',purchase_units:[{description:o.label,amount:{currency_code:'USD',value:(o.cents/100).toFixed(2)}}],application_context:{brand_name:'Novelness',user_action:'PAY_NOW',shipping_preference:'NO_SHIPPING',return_url:BASE_URL+'/?paypal=1',cancel_url:BASE_URL+'/?paypal=0'}});
  const link=(r.links||[]).find(l=>l.rel==='approve'||l.rel==='payer-action');
  if(!r.id||!link)return s.status(400).json({error:(r.details&&r.details[0]&&r.details[0].description)||r.message||'PayPal could not start the payment'});
  (db.ppOrders=db.ppOrders||{})[r.id]={...o,userId:q.uid,at:Date.now()};save();s.json({url:link.href})}));
@@ -237,7 +237,7 @@ app.post('/api/admin/withdrawals/:id/:act',auth,adminOnly,(q,s)=>{const w=(db.wi
 app.post('/api/forgot',wrap(async(q,s)=>{const email=String(q.body.email||'').toLowerCase().trim();const u=db.users.find(x=>x.email===email);
  if(!MAIL_KEY||!MAIL_FROM)return s.json({mail:false});
  if(u&&(!u.reset||Date.now()-u.reset.at>60000)){const code=String(crypto.randomInt(100000,1000000));u.reset={h:sha(code),exp:Date.now()+9e5,tries:0,at:Date.now()};save();
-  await sendMail(u.email,'Your NovelNest reset code','<p>Your password reset code is <b style="font-size:20px">'+code+'</b>. It expires in 15 minutes. If you did not ask for this, ignore this email.</p>')}
+  await sendMail(u.email,'Your Novelness reset code','<p>Your password reset code is <b style="font-size:20px">'+code+'</b>. It expires in 15 minutes. If you did not ask for this, ignore this email.</p>')}
  s.json({mail:true})}));
 app.post('/api/reset',wrap(async(q,s)=>{const email=String(q.body.email||'').toLowerCase().trim(),code=String(q.body.code||'').trim(),pw=String(q.body.password||'');
  const u=db.users.find(x=>x.email===email);if(!u||!u.reset||Date.now()>u.reset.exp||u.reset.tries>=5)return s.status(400).json({error:'Code is wrong or expired. Request a new one.'});
@@ -255,7 +255,7 @@ app.get('/api/novels/:id/cover',wrap(async(q,s)=>{const n=db.novels.find(x=>x.id
 app.post('/api/admin/novels/:id/facebook',auth,adminOnly,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||st(n)!=='approved')return s.status(400).json({error:'Only published novels can be posted'});const x=await fbPost(n);x.ok?s.json(x):s.status(400).json({error:x.error})}));
 app.get('/n/:id',(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||st(n)!=='approved')return s.redirect('/');
  const e=t=>String(t||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const img=n.coverAt?BASE_URL+'/api/novels/'+n.id+'/cover?v='+n.coverAt:BASE_URL+'/icon-512.png';
- s.set('Content-Type','text/html');s.send('<!doctype html><html><head><meta charset="utf-8"><title>'+e(n.title)+' | NovelNest</title><meta property="og:type" content="book"><meta property="og:site_name" content="NovelNest"><meta property="og:title" content="'+e(n.title)+'"><meta property="og:description" content="'+e((n.desc||'Read the first '+FREE+' chapters free on NovelNest').slice(0,200))+'"><meta property="og:image" content="'+img+'"><meta property="og:url" content="'+BASE_URL+'/n/'+n.id+'"><meta name="twitter:card" content="summary_large_image"><meta http-equiv="refresh" content="0;url=/#n='+n.id+'"></head><body><script>location.replace("/#n='+n.id+'")</script></body></html>')});
+ s.set('Content-Type','text/html');s.send('<!doctype html><html><head><meta charset="utf-8"><title>'+e(n.title)+' | Novelness</title><meta property="og:type" content="book"><meta property="og:site_name" content="Novelness"><meta property="og:title" content="'+e(n.title)+'"><meta property="og:description" content="'+e((n.desc||'Read the first '+FREE+' chapters free on Novelness').slice(0,200))+'"><meta property="og:image" content="'+img+'"><meta property="og:url" content="'+BASE_URL+'/n/'+n.id+'"><meta name="twitter:card" content="summary_large_image"><meta http-equiv="refresh" content="0;url=/#n='+n.id+'"></head><body><script>location.replace("/#n='+n.id+'")</script></body></html>')});
 app.post('/api/ai/edit',auth,wrap(async(q,s)=>{if(!AI_KEY)return s.status(400).json({error:'The AI editor is not set up yet'});
  if(!isAdmin(q.user)&&!db.novels.some(n=>n.owner===q.uid))return s.status(403).json({error:'The AI editor is for writers. Upload a novel first.'});
  const text=String(q.body.text||'').trim(),mode=Object.prototype.hasOwnProperty.call(AI_MODES,q.body.mode)?q.body.mode:'grammar',extra=String(q.body.instruction||'').trim().slice(0,300),w=words(text);
@@ -308,4 +308,4 @@ app.post('/api/novels/:id/chapters',auth,(q,s)=>{const n=db.novels.find(x=>x.id=
  n.chapters.push(...add);save();s.json({added:add.length,chapters:n.chapters.length})});
 app.post('/api/novels/:id/complete',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||n.owner!==q.uid)return s.sendStatus(403);n.completed=!!q.body.completed;save();s.json({completed:n.completed})});
 const P=require('path');['index.html','manifest.json','sw.js','icon-192.png','icon-512.png'].forEach(f=>app.get('/'+f,(q,r)=>r.sendFile(P.join(__dirname,f))));
-app.get('/',(q,r)=>r.sendFile(P.join(__dirname,'index.html')));init().then(()=>app.listen(PORT,()=>console.log('NovelNest on '+PORT))).catch(e=>{console.error('Startup failed',e);process.exit(1)});
+app.get('/',(q,r)=>r.sendFile(P.join(__dirname,'index.html')));init().then(()=>app.listen(PORT,()=>console.log('Novelness on '+PORT))).catch(e=>{console.error('Startup failed',e);process.exit(1)});
