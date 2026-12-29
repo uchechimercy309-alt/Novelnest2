@@ -154,6 +154,32 @@ app.post('/api/stars/send',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.
  q.user.stars-=stars;(db.gifts=db.gifts||[]).push({id:crypto.randomUUID(),from:q.uid,to:n.owner,novelId:n.id,stars,value:stars*STAR_KOBO,at:Date.now()});save();s.json({balance:q.user.stars})});
 app.post('/api/stars/convert',auth,(q,s)=>{const w=waitingStars(q.uid);if(!w.stars)return s.status(400).json({error:'No stars to convert yet'});
  const now=Date.now();w.list.forEach(g=>{g.share=Math.floor(g.value*STAR_SHARE/100);g.convertedAt=now});save();s.json({stars:w.stars,amount:w.share/100})});
+// PayPal (USD). The button only appears when both keys are set in Render
+const PP_ID=(process.env.PAYPAL_CLIENT_ID||'').trim(),PP_KEY=(process.env.PAYPAL_SECRET||'').trim(),PP_ON=!!(PP_ID&&PP_KEY);
+const PP_API=process.env.PAYPAL_API||(process.env.PAYPAL_MODE==='sandbox'?'https://api-m.sandbox.paypal.com':'https://api-m.paypal.com');
+async function pp(path,body,method){const t=await fetch(PP_API+'/v1/oauth2/token',{method:'POST',headers:{Authorization:'Basic '+Buffer.from(PP_ID+':'+PP_KEY).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials'}).then(r=>r.json());
+ if(!t.access_token)throw new Error('PayPal keys were refused');
+ return fetch(PP_API+path,{method:method||'POST',headers:{Authorization:'Bearer '+t.access_token,'Content-Type':'application/json'},body:body&&JSON.stringify(body)}).then(r=>r.json())}
+app.post('/api/paypal/create',auth,wrap(async(q,s)=>{if(!PP_ON)return s.status(400).json({error:'PayPal is not set up yet'});
+ let o;if(q.body.stars!==undefined){const stars=+q.body.stars;if(!STAR_PACKS.includes(stars))return s.status(400).json({error:'Choose a star pack'});
+  o={type:'stars',stars,cents:stars*10,kobo:stars*STAR_KOBO,novelId:db.novels.some(n=>n.id===q.body.novelId)?q.body.novelId:null,label:stars+' NovelNest stars'}}
+ else{const n=db.novels.find(x=>x.id===q.body.novelId);if(!n||st(n)!=='approved')return s.status(404).json({error:'This novel is not published yet'});
+  if(has(q.uid,n,true))return s.status(400).json({error:'Already unlocked'});
+  o={type:'unlock',cents:Math.ceil(PRICE/USD_NGN),kobo:PRICE,novelId:n.id,label:'Unlock a novel on NovelNest'}}
+ const r=await pp('/v2/checkout/orders',{intent:'CAPTURE',purchase_units:[{description:o.label,amount:{currency_code:'USD',value:(o.cents/100).toFixed(2)}}],application_context:{brand_name:'NovelNest',user_action:'PAY_NOW',shipping_preference:'NO_SHIPPING',return_url:BASE_URL+'/?paypal=1',cancel_url:BASE_URL+'/?paypal=0'}});
+ const link=(r.links||[]).find(l=>l.rel==='approve'||l.rel==='payer-action');
+ if(!r.id||!link)return s.status(400).json({error:(r.details&&r.details[0]&&r.details[0].description)||r.message||'PayPal could not start the payment'});
+ (db.ppOrders=db.ppOrders||{})[r.id]={...o,userId:q.uid,at:Date.now()};save();s.json({url:link.href})}));
+app.post('/api/paypal/capture',auth,wrap(async(q,s)=>{const id=String(q.body.order||''),o=(db.ppOrders||{})[id];
+ if(!PP_ON||!o||o.userId!==q.uid)return s.status(404).json({error:'Payment not found'});
+ const done=()=>s.json({ok:true,type:o.type,novelId:o.novelId});if(o.done)return done();
+ const path='/v2/checkout/orders/'+encodeURIComponent(id);let r=await pp(path+'/capture',{});
+ if(r.status!=='COMPLETED')r=await pp(path,undefined,'GET');
+ const c=((((r.purchase_units||[])[0]||{}).payments||{}).captures||[])[0];
+ if(c&&c.status==='PENDING')return s.status(400).json({error:'PayPal is still processing your payment. Open the app again later.',pending:true});
+ if(!c||c.status!=='COMPLETED'||c.amount.currency_code!=='USD'||Math.round(+c.amount.value*100)<o.cents)return s.status(400).json({error:'Payment not completed. Please try again.'});
+ if(!o.done){const ref='pp_'+id;if(o.type==='unlock')grant(ref,o.userId,o.novelId,o.kobo);else{const L=db.starBuys=db.starBuys||[];if(!L.some(x=>x.ref===ref)){q.user.stars=(q.user.stars||0)+o.stars;L.push({ref,userId:o.userId,stars:o.stars,amount:o.kobo,at:Date.now()})}}o.done=true;save()}
+ done()}));
 app.get('/api/pay/verify/:ref',auth,wrap(async(q,s)=>{const r=await ps('/transaction/verify/'+q.params.ref);const d=r.data;
  if(r.status&&d.status==='success'&&d.metadata?.userId===q.uid){const o=settle(d);if(o)return s.json({ok:true,novelId:o.novelId,type:o.type})}
  s.status(400).json({error:'Payment not confirmed'})}));
@@ -192,7 +218,7 @@ app.get('/api/admin/stats',auth,adminOnly,(q,s)=>{const now=Date.now(),D=864e5,U
 app.get('/api/admin/transactions',auth,adminOnly,(q,s)=>{const t=String(q.query.q||'').toLowerCase().trim(),lim=Math.min(5000,Math.max(1,+q.query.limit||50));
  const U=new Map(db.users.map(u=>[u.id,u])),N=new Map(db.novels.map(n=>[n.id,n.title]));
  const row=(type,x,status)=>{const u=U.get(x.userId)||{};return{type,name:u.name||'Deleted user',email:u.email||'',novel:x.novelId?N.get(x.novelId)||'Removed novel':'',amount:x.amount/100,at:x.at,ref:x.ref||'',status}};
- const all=[...db.purchases.map(p=>row('Unlock',p,'paid')),...(db.starBuys||[]).map(p=>row('Stars ('+p.stars+')',p,'paid')),...(db.editLog||[]).map(e=>row('Editing fee',e,'paid')),...(db.withdrawals||[]).map(w=>row('Withdrawal',w,w.status))].filter(x=>!t||[x.type,x.name,x.email,x.novel,x.ref,x.status].join(' ').toLowerCase().includes(t)).sort((a,b)=>b.at-a.at);
+ const all=[...db.purchases.map(p=>row(/^pp_/.test(p.ref)?'Unlock (PayPal)':'Unlock',p,'paid')),...(db.starBuys||[]).map(p=>row('Stars ('+p.stars+')'+(/^pp_/.test(p.ref)?' PayPal':''),p,'paid')),...(db.editLog||[]).map(e=>row('Editing fee',e,'paid')),...(db.withdrawals||[]).map(w=>row('Withdrawal',w,w.status))].filter(x=>!t||[x.type,x.name,x.email,x.novel,x.ref,x.status].join(' ').toLowerCase().includes(t)).sort((a,b)=>b.at-a.at);
  const sum=f=>all.filter(f).reduce((a,x)=>a+x.amount,0);
  s.json({total:all.length,received:sum(x=>x.type!=='Withdrawal'),paidOut:sum(x=>x.type==='Withdrawal'&&x.status==='paid'),pending:sum(x=>x.status==='pending'),list:all.slice(0,lim)})});
 app.get('/api/wallet',auth,(q,s)=>{const w=walletOf(q.uid),L=(db.withdrawals||[]).filter(x=>x.userId===q.uid).sort((a,b)=>b.at-a.at);const b=q.user.bank;
@@ -269,7 +295,7 @@ app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.no
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
 app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),usersN:isAdmin(q.user)?db.users.length:0,pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
-app.get('/api/config',(q,s)=>s.json({usdRate:USD_NGN,whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,ai:!!AI_KEY,googleClientId:GOOGLE_CLIENT_ID,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
+app.get('/api/config',(q,s)=>s.json({usdRate:USD_NGN,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_SECRET),whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,ai:!!AI_KEY,googleClientId:GOOGLE_CLIENT_ID,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
 // links the Android app to this website, so it opens without an address bar
 app.get('/.well-known/assetlinks.json',(q,s)=>s.json([{relation:['delegate_permission/common.handle_all_urls'],target:{namespace:'android_app',package_name:'com.onrender.novelnest_t0xt.twa',
  sha256_cert_fingerprints:['DB:4D:C6:AF:5F:11:24:71:93:87:0E:78:30:74:FD:7A:02:FE:52:C9:C0:5E:5C:79:93:5E:ED:DC:65:CA:45:77']}}]));
