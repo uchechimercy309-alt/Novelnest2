@@ -155,7 +155,11 @@ function readerView(A,c,n){
    const pick=(sel,key,attr,conv)=>document.querySelectorAll('#sheet ['+sel+']').forEach(b=>b.onclick=()=>{RS[key]=conv?conv(b.dataset[attr]):b.dataset[attr];saveRS();apply();document.querySelectorAll('#sheet ['+sel+']').forEach(x=>x.classList.toggle('on',x===b))});
    pick('data-lh','lh','lh',Number);pick('data-th','th','th');pick('data-ff','ff','ff')})}}
 let NAV=[],LAST=null,POPPED=false;
-function track(){if(LAST&&!POPPED&&(LAST.V!==V||LAST.NID!==NID||V==='read'&&LAST.CH!==CH)){NAV.push(LAST);history.pushState({n:NAV.length},'')}LAST={V,NID,CH};POPPED=false}
+function track(){if(LAST&&!POPPED&&(LAST.V!==V||LAST.NID!==NID||V==='read'&&LAST.CH!==CH)){NAV.push(LAST);history.pushState({n:NAV.length},'')}LAST={V,NID,CH};POPPED=false;keep()}
+// Remember the current screen, so refreshing stays on it
+function keep(y){try{sessionStorage.setItem('pg',JSON.stringify({V,NID,CH,EI,FROM,TK,PRE,Q,SORT,GEN,NAV,y:y||0}))}catch(e){}}
+addEventListener('pagehide',()=>keep(scrollY));history.scrollRestoration='manual';
+function restore(){try{const t=(performance.getEntriesByType('navigation')[0]||{}).type;if(t!=='reload'&&t!=='back_forward')return 0;const p=JSON.parse(sessionStorage.getItem('pg'));if(!p)return 0;({V,NID,CH,EI,FROM,TK,PRE,Q,SORT,GEN,NAV}=p);return p.y}catch(e){return 0}}
 addEventListener('popstate',()=>{const p=NAV.pop();if(!p)return;({V,NID,CH}=p);POPPED=true;render();scrollTo(0,0)});
 async function render(){
  track();
@@ -287,6 +291,6 @@ function logout(){if(!T)return go('acct');if(!confirm('Log out of NovelNest?'))r
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>b.dataset.v==='out'?logout():go(b.dataset.v));
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js');
 if(VID)fetch('/api/visit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({v:VID}),keepalive:true}).catch(()=>{});
-(async()=>{CFG=await api('/config').catch(()=>({}));const ref=new URLSearchParams(location.search).get('reference');
- if(ref&&T){history.replaceState({},'','/');try{const r=await api('/pay/verify/'+ref);if(r.type==='stars'){NID=r.novelId;V=NID?'novel':'stars';alert('⭐ Your stars have been added')}else{NID=r.novelId;V='novel'}}catch(e){alert(e.message)}}await payPalBack();const m=/^#n=([\w-]+)$/.exec(location.hash);if(m&&!ref){NID=m[1];V='novel';history.replaceState({},'','/')}render();setTimeout(hideSplash,900)})();
+(async()=>{CFG=await api('/config').catch(()=>({}));const Y=restore();const ref=new URLSearchParams(location.search).get('reference');
+ if(ref&&T){history.replaceState({},'','/');try{const r=await api('/pay/verify/'+ref);if(r.type==='stars'){NID=r.novelId;V=NID?'novel':'stars';alert('⭐ Your stars have been added')}else{NID=r.novelId;V='novel'}}catch(e){alert(e.message)}}await payPalBack();const m=/^#n=([\w-]+)$/.exec(location.hash);if(m&&!ref){NID=m[1];V='novel';history.replaceState({},'','/')}await render();if(Y)scrollTo(0,Y);setTimeout(hideSplash,900)})();
 </script></body></html>
