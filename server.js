@@ -200,6 +200,17 @@ app.post('/api/ad/claim',auth,(q,s)=>{let p;try{p=jwt.verify(q.body.token,JWT_SE
  const n=db.novels.find(x=>x.id===p.n);if(!n)return s.status(404).json({error:'Not found'});const ch=adNext(q.uid,n);if(ch<0)return s.status(400).json({error:'No more chapters to unlock'});
  usedAd.add(p.jti);(db.adUnlocks=db.adUnlocks||[]).push({userId:q.uid,novelId:n.id,ch,at:Date.now()});save();s.json({chapter:ch})});
 const editable=(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||(n.owner!==q.uid&&!isAdminId(q.uid))){s.status(403).json({error:'Not allowed'});return null}return n};
+// Writers' unfinished work. Private to the writer and kept until published or deleted
+const draftOf=(uid,id)=>(db.drafts||[]).find(d=>d.userId===uid&&d.id===id);
+app.get('/api/drafts',auth,(q,s)=>s.json((db.drafts||[]).filter(d=>d.userId===q.uid&&d.id.startsWith('new-')).sort((a,b)=>b.at-a.at).map(d=>({id:d.id,title:d.title,words:words(d.text||''),at:d.at}))));
+app.get('/api/drafts/:id',auth,(q,s)=>s.json({draft:draftOf(q.uid,q.params.id)||null}));
+app.put('/api/drafts/:id',auth,(q,s)=>{const id=q.params.id,b=q.body||{},str=(v,n)=>String(v||'').slice(0,n);
+ if(!/^[\w-]{1,80}$/.test(id))return s.status(400).json({error:'Bad draft'});
+ if(String(b.text||'').length>1500000)return s.status(400).json({error:'This draft is too long to save'});
+ let d=draftOf(q.uid,id);db.drafts=db.drafts||[];
+ if(!d){if(db.drafts.filter(x=>x.userId===q.uid).length>=20)return s.status(400).json({error:'You have 20 drafts. Delete one first.'});db.drafts.push(d={userId:q.uid,id})}
+ Object.assign(d,{title:str(b.title,150),genre:str(b.genre,40),desc:str(b.desc,500),text:str(b.text,1500000),cover:str(b.cover,600000),base:+b.base||0,at:Date.now()});save();s.json({ok:true,at:d.at})});
+app.delete('/api/drafts/:id',auth,(q,s)=>{db.drafts=(db.drafts||[]).filter(d=>!(d.userId===q.uid&&d.id===q.params.id));save();s.json({ok:true})});
 app.get('/api/novels/:id/edit',auth,(q,s)=>{const n=editable(q,s);if(n)s.json({title:n.title,genre:n.genre,desc:n.desc,chapters:n.chapters})});
 app.put('/api/novels/:id',auth,(q,s)=>{const n=editable(q,s);if(!n)return;const{title,genre,desc}=q.body;if(!title||!String(title).trim())return s.status(400).json({error:'Title required'});n.title=String(title).trim().slice(0,150);n.genre=String(genre||'').slice(0,40);n.desc=String(desc||'').slice(0,500);save();s.json({ok:true})});
 app.put('/api/novels/:id/ch/:i',auth,(q,s)=>{const n=editable(q,s);if(!n)return;const i=+q.params.i;if(!n.chapters[i])return s.status(404).json({error:'Chapter not found'});const x=String(q.body.x||'').trim();if(words(x)<50)return s.status(400).json({error:'Chapter text is too short'});n.chapters[i]={t:String(q.body.t||'Chapter '+(i+1)).trim().slice(0,150),x};save();s.json({ok:true})});
