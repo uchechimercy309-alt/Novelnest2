@@ -119,7 +119,7 @@ app.post('/api/payout',auth,wrap(async(q,s)=>{const code=String(q.body.bank_code
  if(!r.status)return s.status(400).json({error:r.message||'Could not verify this bank account'});
  const bl=await ps('/bank?country=nigeria&perPage=200');const b=(bl.data||[]).find(x=>x.code===code);
  q.user.bank={name:b?b.name:'Bank',acct:'••••'+num.slice(-4),holder:r.data.account_name||'',code,number:num};save();s.json({ok:true,account_name:r.data.account_name})}));
-app.get('/api/novels',(q,s)=>{const t=(q.query.q||'').toLowerCase();let l=db.novels.filter(n=>st(n)==='approved'&&(!t||[n.title,n.author,n.genre].join(' ').toLowerCase().includes(t)));
+app.get('/api/novels',optAuth,(q,s)=>{const t=(q.query.q||'').toLowerCase(),no=blockedBy(q.uid);let l=db.novels.filter(n=>st(n)==='approved'&&!no.includes(n.owner)&&(!t||[n.title,n.author,n.genre].join(' ').toLowerCase().includes(t)));
  const score=n=>(n.reads||0)+db.purchases.filter(p=>p.novelId===n.id).length*10;
  if(q.query.sort==='popular')l=[...l].sort((a,b)=>score(b)-score(a));s.json(l.map(pub))});
 app.get('/api/novels/:id',optAuth,wrap(async(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||!canSee(q.uid,n))return s.status(404).json({error:'Not found'});
@@ -211,6 +211,54 @@ app.put('/api/drafts/:id',auth,(q,s)=>{const id=q.params.id,b=q.body||{},str=(v,
  if(!d){if(db.drafts.filter(x=>x.userId===q.uid).length>=20)return s.status(400).json({error:'You have 20 drafts. Delete one first.'});db.drafts.push(d={userId:q.uid,id})}
  Object.assign(d,{title:str(b.title,150),genre:str(b.genre,40),desc:str(b.desc,500),text:str(b.text,1500000),cover:str(b.cover,600000),base:+b.base||0,at:Date.now()});save();s.json({ok:true,at:d.at})});
 app.delete('/api/drafts/:id',auth,(q,s)=>{db.drafts=(db.drafts||[]).filter(d=>!(d.userId===q.uid&&d.id===q.params.id));save();s.json({ok:true})});
+// ---- Ratings, comments, reporting and blocking ----
+function blockedBy(uid){return((uid&&db.users.find(u=>u.id===uid))||{}).blocked||[]}
+const visibleNovel=(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n||!canSee(q.uid,n)){s.status(404).json({error:'Not found'});return null}return n};
+app.get('/api/novels/:id/comments',optAuth,(q,s)=>{const n=visibleNovel(q,s);if(!n)return;const no=blockedBy(q.uid),R=(db.ratings||[]).filter(r=>r.novelId===n.id);
+ const mod=!!q.uid&&(n.owner===q.uid||isAdminId(q.uid));
+ const hidden=new Set((db.reports||[]).filter(r=>r.by===q.uid&&r.kind==='comment').map(r=>r.target));
+ s.json({rating:R.length?Math.round(R.reduce((a,r)=>a+r.n,0)/R.length*10)/10:0,ratings:R.length,yours:(R.find(r=>r.userId===q.uid)||{}).n||0,
+  list:(db.comments||[]).filter(c=>c.novelId===n.id&&!no.includes(c.userId)&&!hidden.has(c.id)).slice(-50).reverse().map(c=>({id:c.id,name:(db.users.find(u=>u.id===c.userId)||{}).name||'Reader',text:c.text,at:c.at,mine:c.userId===q.uid,canDelete:mod||c.userId===q.uid}))})});
+app.post('/api/novels/:id/rate',auth,(q,s)=>{const n=visibleNovel(q,s);if(!n)return;const v=+q.body.n;
+ if(n.owner===q.uid)return s.status(400).json({error:'You cannot rate your own novel'});if(![1,2,3,4,5].includes(v))return s.status(400).json({error:'Rate from 1 to 5'});
+ const R=db.ratings=db.ratings||[],r=R.find(x=>x.novelId===n.id&&x.userId===q.uid);if(r)r.n=v;else R.push({novelId:n.id,userId:q.uid,n:v});save();s.json({ok:true})});
+app.post('/api/novels/:id/comments',auth,(q,s)=>{const n=visibleNovel(q,s);if(!n)return;const text=String(q.body.text||'').trim().slice(0,1000);
+ if(!text)return s.status(400).json({error:'Write a comment first'});if(blockedBy(n.owner).includes(q.uid))return s.status(403).json({error:'You cannot comment on this novel'});
+ const L=db.comments=db.comments||[];if(L.filter(c=>c.userId===q.uid&&c.at>Date.now()-6e4).length>=5)return s.status(429).json({error:'Please wait a minute before commenting again'});
+ L.push({id:crypto.randomUUID(),novelId:n.id,userId:q.uid,text,at:Date.now()});save();s.json({ok:true})});
+app.delete('/api/comments/:id',auth,(q,s)=>{const c=(db.comments||[]).find(x=>x.id===q.params.id),n=c&&db.novels.find(x=>x.id===c.novelId);
+ if(!c||!(c.userId===q.uid||isAdminId(q.uid)||(n&&n.owner===q.uid)))return s.status(403).json({error:'Not allowed'});db.comments=db.comments.filter(x=>x!==c);save();s.json({ok:true})});
+app.post('/api/report',auth,(q,s)=>{const{kind,id}=q.body,reason=String(q.body.reason||'').trim().slice(0,500);
+ const t=kind==='comment'?(db.comments||[]).find(c=>c.id===id):kind==='novel'?db.novels.find(n=>n.id===id):null;
+ if(!t)return s.status(404).json({error:'Not found'});if(!reason)return s.status(400).json({error:'Say what is wrong'});
+ const L=db.reports=db.reports||[];if(!L.some(r=>r.by===q.uid&&r.target===id)){L.push({id:crypto.randomUUID(),kind,target:id,by:q.uid,reason,at:Date.now()});save()}s.json({ok:true})});
+app.post('/api/block',auth,(q,s)=>{const t=q.body.commentId?(db.comments||[]).find(c=>c.id===q.body.commentId):db.novels.find(n=>n.id===q.body.novelId),who=t&&(t.userId||t.owner);
+ if(!who||who===q.uid)return s.status(400).json({error:'Cannot block this user'});q.user.blocked=[...new Set([...(q.user.blocked||[]),who])];save();s.json({ok:true})});
+app.get('/api/blocked',auth,(q,s)=>s.json((q.user.blocked||[]).map(id=>({id,name:(db.users.find(u=>u.id===id)||{}).name||'Deleted user'}))));
+app.post('/api/unblock',auth,(q,s)=>{q.user.blocked=(q.user.blocked||[]).filter(x=>x!==q.body.id);save();s.json({ok:true})});
+// ---- Account deletion ----
+app.post('/api/account/delete',auth,(q,s)=>{const id=q.uid;
+ if(isAdmin(q.user))return s.status(400).json({error:'The admin account cannot be deleted here'});
+ if(q.body.confirm!=='DELETE')return s.status(400).json({error:'Type DELETE to confirm'});
+ if((db.withdrawals||[]).some(w=>w.userId===id&&w.status==='pending'))return s.status(400).json({error:'You have a withdrawal waiting. Delete your account after it is paid.'});
+ const gone=new Set(db.novels.filter(n=>n.owner===id).map(n=>n.id));db.novels=db.novels.filter(n=>!gone.has(n.id));
+ for(const k of['comments','ratings','drafts','aiUse'])db[k]=(db[k]||[]).filter(x=>x.userId!==id&&!gone.has(x.novelId));
+ db.reports=(db.reports||[]).filter(r=>r.by!==id);(db.withdrawals||[]).forEach(w=>{if(w.userId===id)delete w.bank});
+ db.users=db.users.filter(u=>u.id!==id);db.users.forEach(u=>{if(u.blocked)u.blocked=u.blocked.filter(x=>x!==id)});save();s.json({ok:true})});
+// ---- Legal pages (also the links Google Play asks for) ----
+const SUPPORT=()=>String(process.env.SUPPORT_EMAIL||'').replace(/[<>&"]/g,'');
+const page=(title,body)=>(q,s)=>s.set('Content-Type','text/html; charset=utf-8').send('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+title+' | Novelness</title><style>body{font:15px/1.6 system-ui,sans-serif;max-width:640px;margin:0 auto;padding:18px;background:#faf7f2;color:#222}a{color:#c2410c}</style></head><body><p><a href="/">← Novelness</a></p><h1>'+title+'</h1>'+body+(SUPPORT()?'<p>Contact: <a href="mailto:'+SUPPORT()+'">'+SUPPORT()+'</a></p>':'<p>Contact us from Help &amp; support in the app.</p>')+'</body></html>');
+app.get('/privacy',page('Privacy Policy',`<p>Last updated 1 January 2027.</p>
+<h3>What we collect</h3><ul><li>Your name, email and a scrambled (hashed) password, or your Google account ID if you sign in with Google.</li><li>Writers: bank name, account number and account holder name, to pay earnings.</li><li>What you write: novels, drafts, comments, ratings and reports.</li><li>Purchases, unlocks, stars, withdrawals, bookshelf and reading progress.</li><li>A random device ID and visit and reading counts.</li></ul>
+<h3>How we use it</h3><p>To run the app, take payments, pay writers, keep people safe and see how the app is used. We do not sell your data.</p>
+<h3>Who else handles it</h3><p>Paystack and PayPal process payments (we never see your card number). Google handles Google sign-in. Our hosting and database providers store the data. If a writer uses the AI editor, the text sent is processed by Anthropic. Admins may post a published novel's title and summary to Facebook. Advertising providers, when ads are shown, may collect device data.</p>
+<h3>Keeping and deleting</h3><p>We keep your data while your account is open. You can delete your account in the app under Account. Payment records are kept, without your name or email, for accounting.</p>
+<h3>Children</h3><p>Novelness is not for children under 13.</p>`));
+app.get('/terms',page('Terms of Use',`<p>By using Novelness you agree to these rules.</p>
+<h3>Not allowed</h3><ul><li>Any sexual content involving anyone under 18.</li><li>Hate, harassment, threats, or promoting violence or self-harm.</li><li>Copying other people's work, or posting what you have no right to post.</li><li>Pornographic content, scams, spam or sharing private information.</li></ul>
+<h3>Moderation</h3><p>You can report novels and comments and block users. We may hide or remove content and close accounts that break these rules.</p>
+<h3>Writers and payments</h3><p>Writers own their work and let us show and sell it in the app. Writers receive 30% of chapter unlocks and ${STAR_SHARE}% of converted stars. Withdrawals are reviewed and paid to the writer's bank account. Unlocks and stars are not refundable unless the law requires it or a payment went wrong.</p>`));
+app.get('/delete-account',page('Delete your account',`<ol><li>Open <a href="/">Novelness</a> and log in.</li><li>Go to Me, then Account &amp; password.</li><li>Tap <b>Delete my account</b> and type DELETE.</li></ol><p>This removes your name, email, password, bank details, novels, drafts, comments and ratings. Unused stars and unwithdrawn earnings are lost. Payment records are kept without your personal details.</p><p>Cannot log in? Email us from your account address.</p>`));
 app.get('/api/novels/:id/edit',auth,(q,s)=>{const n=editable(q,s);if(n)s.json({title:n.title,genre:n.genre,desc:n.desc,chapters:n.chapters})});
 app.put('/api/novels/:id',auth,(q,s)=>{const n=editable(q,s);if(!n)return;const{title,genre,desc}=q.body;if(!title||!String(title).trim())return s.status(400).json({error:'Title required'});n.title=String(title).trim().slice(0,150);n.genre=String(genre||'').slice(0,40);n.desc=String(desc||'').slice(0,500);save();s.json({ok:true})});
 app.put('/api/novels/:id/ch/:i',auth,(q,s)=>{const n=editable(q,s);if(!n)return;const i=+q.params.i;if(!n.chapters[i])return s.status(404).json({error:'Chapter not found'});const x=String(q.body.x||'').trim();if(words(x)<50)return s.status(400).json({error:'Chapter text is too short'});n.chapters[i]={t:String(q.body.t||'Chapter '+(i+1)).trim().slice(0,150),x};save();s.json({ok:true})});
@@ -221,6 +269,11 @@ app.post('/api/novels/:id/edit-fee',auth,wrap(async(q,s)=>{const n=db.novels.fin
  const ref='ed_'+crypto.randomBytes(10).toString('hex');const r=await ps('/transaction/initialize','POST',{email:q.user.email,amount:EDIT_FEE,currency:'NGN',reference:ref,callback_url:BASE_URL+'/',metadata:{type:'edit',novelId:n.id,userId:q.uid}});
  if(!r.status)return s.status(400).json({error:r.message});s.json({url:r.data.authorization_url})}));
 const adminOnly=(q,s,next)=>isAdmin(q.user)?next():s.status(403).json({error:'Admins only'});
+app.get('/api/admin/reports',auth,adminOnly,(q,s)=>s.json((db.reports||[]).filter(r=>!r.done).map(r=>{const t=r.kind==='comment'?(db.comments||[]).find(c=>c.id===r.target):db.novels.find(n=>n.id===r.target);
+ return{id:r.id,kind:r.kind,reason:r.reason,at:r.at,by:(db.users.find(u=>u.id===r.by)||{}).name||'Deleted user',text:t?(r.kind==='comment'?t.text:t.title):'Already removed',novelId:r.kind==='novel'?r.target:t&&t.novelId}})));
+app.post('/api/admin/reports/:id/:act',auth,adminOnly,(q,s)=>{const r=(db.reports||[]).find(x=>x.id===q.params.id&&!x.done),a=q.params.act;if(!r||!['remove','dismiss'].includes(a))return s.status(404).json({error:'Not found or already handled'});
+ if(a==='remove'){if(r.kind==='comment')db.comments=(db.comments||[]).filter(c=>c.id!==r.target);else{const n=db.novels.find(x=>x.id===r.target);if(n){n.status='changes';n.note='Hidden after a report: '+r.reason}}}
+ db.reports.forEach(x=>{if(x.id===r.id||(a==='remove'&&x.target===r.target))x.done=Date.now()});save();s.json({ok:true})});
 app.get('/api/admin/pending',auth,adminOnly,(q,s)=>s.json(db.novels.filter(n=>['pending','editing','changes'].includes(st(n))).map(pub)));
 app.post('/api/admin/novels/:id/review',auth,adminOnly,(q,s)=>{const n=db.novels.find(x=>x.id===q.params.id);if(!n)return s.status(404).json({error:'Not found'});const d=q.body.decision;
  if(d==='approve'){n.status='approved';n.note='';if(!n.fbPost&&FB_ID&&FB_TOKEN)fbPost(n).then(x=>{if(!x.ok)console.error('Facebook post failed:',x.error)})}else if(d==='changes'){n.status='changes';n.note=String(q.body.note||'').slice(0,1000)}else return s.status(400).json({error:'Bad decision'});save();s.json({status:n.status})});
@@ -305,7 +358,7 @@ const today=()=>new Date().toISOString().slice(0,10),yest=()=>new Date(Date.now(
 app.post('/api/progress',auth,(q,s)=>{const n=db.novels.find(x=>x.id===q.body.novelId),i=+q.body.ch;if(!n||!(i>=0&&i<n.chapters.length)||(i>=FREE&&!has(q.uid,n)&&!adList(q.uid,n.id).includes(i)))return s.sendStatus(400);(q.user.progress=q.user.progress||{})[n.id]=i;save();s.json({ok:true})});
 app.post('/api/lib/:id',auth,(q,s)=>{const l=q.user.lib=q.user.lib||[],i=l.indexOf(q.params.id);i<0?l.push(q.params.id):l.splice(i,1);save();s.json({in:i<0})});
 app.post('/api/checkin',auth,(q,s)=>{if(q.user.last!==today()){q.user.streak=q.user.last===yest()?(q.user.streak||0)+1:1;q.user.last=today();save()}s.json({streak:q.user.streak})});
-app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),usersN:isAdmin(q.user)?db.users.length:0,pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
+app.get('/api/me',auth,(q,s)=>s.json({admin:isAdmin(q.user),usersN:isAdmin(q.user)?db.users.length:0,pendingR:isAdmin(q.user)?(db.reports||[]).filter(r=>!r.done).length:0,pendingW:isAdmin(q.user)?(db.withdrawals||[]).filter(w=>w.status==='pending').length:0,pending:isAdmin(q.user)?db.novels.filter(n=>['pending','editing'].includes(st(n))).length:0,streak:(q.user.last===today()||q.user.last===yest())?q.user.streak||0:0,checked:q.user.last===today(),lib:(q.user.lib||[]).map(id=>db.novels.find(n=>n.id===id)).filter(Boolean).map(n=>({...pub(n),ch:(q.user.progress||{})[n.id]||0}))}));
 app.get('/api/config',(q,s)=>s.json({usdRate:USD_NGN,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_SECRET),whatsapp:(process.env.SUPPORT_WHATSAPP||'').replace(/\D/g,''),email:process.env.SUPPORT_EMAIL||'',ads:ADS,adSeconds:AD_SECONDS,ai:!!AI_KEY,googleClientId:GOOGLE_CLIENT_ID,adHtml:process.env.AD_HTML||'',adVideo:/^https:\/\/.+\.(mp4|webm)(\?.*)?$/i.test(process.env.AD_VIDEO_URL||'')?process.env.AD_VIDEO_URL:'',adScript:/^https:\/\//.test(process.env.AD_SCRIPT_URL||'')?process.env.AD_SCRIPT_URL:''}));
 // links the Android app to this website, so it opens without an address bar
 app.get('/.well-known/assetlinks.json',(q,s)=>s.json(['com.novelness.app','com.onrender.novelnest_t0xt.twa'].map(package_name=>({relation:['delegate_permission/common.handle_all_urls'],target:{namespace:'android_app',package_name,
